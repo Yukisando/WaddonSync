@@ -5,57 +5,77 @@ import 'dart:async';
 import 'package:archive/archive.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:url_launcher/url_launcher.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:package_info_plus/package_info_plus.dart';
 import 'package:uuid/uuid.dart';
-import 'package:flutter/services.dart';
 
 // Services
+import 'services/app_paths.dart';
 import 'services/google_drive_service.dart';
 import 'services/compression_service.dart';
-import 'services/app_update_service.dart';
+import 'services/uninstaller.dart';
+import 'services/updater.dart';
 import 'services/wow_installation.dart';
+import 'ui/task_dialog.dart';
+import 'ui/theme.dart';
+import 'ui/toast.dart';
+import 'ui/widgets.dart';
 
-void main() {
-  // Capture Flutter framework errors and run the app in a guarded zone.
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
   FlutterError.onError = (FlutterErrorDetails details) {
-    // Send framework errors to the console in Release as well.
     FlutterError.presentError(details);
   };
+  await Updater.init();
+  final accent = await Accent.load();
 
-  runZonedGuarded(
-    () {
-      runApp(const MyApp());
-    },
-    (error, stack) {
-      // Print errors to console for diagnostics (visible if a console is attached).
-      debugPrint('Unhandled Zone error: $error');
-      debugPrint('$stack');
-    },
-  );
+  runZonedGuarded(() => runApp(MyApp(accent: accent)), (error, stack) {
+    debugPrint('Unhandled Zone error: $error');
+    debugPrint('$stack');
+  });
 }
 
 class MyApp extends StatefulWidget {
-  const MyApp({super.key});
+  final Accent accent;
+  const MyApp({super.key, required this.accent});
 
   @override
   State<MyApp> createState() => _MyAppState();
 }
 
-class _MyAppState extends State<MyApp> {
-  // Start with dark mode as default
-  ThemeMode _themeMode = ThemeMode.dark;
+/// Follows Windows light/dark and the Windows accent colour, live.
+class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
+  late Accent _accent = widget.accent;
 
-  void _toggleTheme() {
-    setState(() {
-      _themeMode = _themeMode == ThemeMode.light
-          ? ThemeMode.dark
-          : ThemeMode.light;
-    });
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  Future<void> _reloadAccent() async {
+    final a = await Accent.load();
+    if (mounted && (a.light != _accent.light || a.dark != _accent.dark)) {
+      setState(() => _accent = a);
+    }
+  }
+
+  @override
+  void didChangePlatformBrightness() {
+    setState(() {});
+    _reloadAccent();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _reloadAccent();
   }
 
   @override
@@ -63,51 +83,34 @@ class _MyAppState extends State<MyApp> {
     return MaterialApp(
       title: 'WaddonSync',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: Colors.blueGrey,
-          brightness: Brightness.light,
-        ),
-        useMaterial3: true,
-      ),
-      darkTheme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: Colors.blueGrey,
-          brightness: Brightness.dark,
-        ),
-        useMaterial3: true,
-      ),
-      themeMode: _themeMode,
-      home: HomePage(onToggleTheme: _toggleTheme, themeMode: _themeMode),
+      theme: buildTheme(Palette.build(dark: false, accent: _accent)),
+      darkTheme: buildTheme(Palette.build(dark: true, accent: _accent)),
+      themeMode: ThemeMode.system,
+      builder: (context, child) => Stack(children: [?child, const ToastHost()]),
+      home: const HomePage(),
     );
   }
 }
 
 class HomePage extends StatefulWidget {
-  final VoidCallback onToggleTheme;
-  final ThemeMode themeMode;
-
-  const HomePage({
-    super.key,
-    required this.onToggleTheme,
-    required this.themeMode,
-  });
+  const HomePage({super.key});
 
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
 class _HomePageState extends State<HomePage> {
-  String? wowRootPath;
+  // WoW folders ("World of Warcraft" roots), possibly on different drives:
+  // Retail on D:, Classic on C:... Game versions are gathered from all.
+  List<String> wowRoots = [];
   String? lastZipPath;
 
   bool isWorking = false;
-  // Progress card for backup / upload work (empty label = hidden).
+  // Small progress card for quick work (listing saves); long work uses the
+  // blocking task dialog.
   String _taskLabel = '';
   double? _taskProgress;
-  int _lastProgressPct = -1;
 
-  // Game versions (_retail_, _classic_era_, ...) found under wowRootPath.
   List<WowFlavor> detectedFlavors = [];
   // Flavor folders the user chose to back up. Null until loaded from settings
   // or defaulted, so a fresh install selects every detected version.
@@ -121,13 +124,32 @@ class _HomePageState extends State<HomePage> {
       .where((f) => selectedFlavorFolders.contains(f.folder))
       .toList();
 
-  void _setWowRoot(String path) {
-    wowRootPath = normalizeWowRoot(path);
+  bool get hasWowFolder => wowRoots.isNotEmpty;
+
+  /// Adds a WoW folder. Returns how many new game versions it brought.
+  int _addWowRoot(String path) {
+    final root = normalizeWowRoot(path);
+    if (wowRoots.any((r) => samePath(r, root))) return 0;
+    final before = detectedFlavors.map((f) => f.folder).toSet();
+    wowRoots = [...wowRoots, root];
+    _rescanFlavors();
+    final added = detectedFlavors
+        .where((f) => !before.contains(f.folder))
+        .map((f) => f.folder);
+    // New versions start selected.
+    if (_selectedFlavorFolders != null) {
+      _selectedFlavorFolders = {..._selectedFlavorFolders!, ...added};
+    }
+    return added.length;
+  }
+
+  void _removeWowRoot(String root) {
+    wowRoots = wowRoots.where((r) => !samePath(r, root)).toList();
     _rescanFlavors();
   }
 
   void _rescanFlavors() {
-    detectedFlavors = wowRootPath == null ? [] : detectWowFlavors(wowRootPath!);
+    detectedFlavors = detectWowFlavorsInRoots(wowRoots);
     if (_selectedFlavorFolders == null && detectedFlavors.isNotEmpty) {
       _selectedFlavorFolders = detectedFlavors.map((f) => f.folder).toSet();
     }
@@ -152,12 +174,9 @@ class _HomePageState extends State<HomePage> {
 
   // Google Drive service
   GoogleDriveService? _driveService;
-  final AppUpdateService _updateService = AppUpdateService();
-  bool _isCheckingForUpdates = false;
-  String _updateProgressLabel = '';
-  double? _updateProgressValue;
-  String? _installedReleaseTag;
-  String _appVersionHint = '';
+  late final Updater _updater = Updater(_appendLog);
+  bool _settingsLoaded = false;
+  bool _scannedDrives = false;
 
   // Live log streaming
   final List<String> _liveLogs = [];
@@ -168,14 +187,9 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    // Normal initialization sequence: load settings, detect installation, and migrate temp zips.
-    _loadSettings();
-    _attemptAutoDetect();
-    _migrateOldTempZips();
-
-    // Initialize live log stream
     _logController = StreamController<String>.broadcast();
     _logSubscription = _logController!.stream.listen((line) {
+      if (!mounted) return;
       setState(() {
         _liveLogs.add(line);
         if (_liveLogs.length > 400) _liveLogs.removeAt(0);
@@ -191,301 +205,142 @@ class _HomePageState extends State<HomePage> {
       });
     });
 
-    // Initialize Google Drive service
     _driveService = GoogleDriveService(_appendLog);
+    _updater.onNewRelease = _showUpdateAvailable;
+    _updater.addListener(_onUpdaterChanged);
 
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      unawaited(_logAppVersionOnStartup());
-      unawaited(_initializeUpdateState());
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final isNew = !await (await _getLocalFile('settings.json')).exists();
+      await _loadSettings();
+      await _attemptAutoDetect();
+      await _refreshLocalBackups();
+      await _appendLog('App launch version: ${Updater.current}');
+      await _welcome(isNew);
+      _updater.start();
     });
+  }
+
+  void _onUpdaterChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    _updater.removeListener(_onUpdaterChanged);
+    _updater.dispose();
     _logSubscription?.cancel();
     _logController?.close();
     _logScrollController.dispose();
     super.dispose();
   }
 
-  Future<File> _getLocalFile(String name) async {
-    final dir = await getApplicationSupportDirectory();
-    // put our files under a clearer bundle id folder to avoid com.example
-    final appFolder = Directory(
-      p.join(dir.parent.path, 'com.waddonsync', 'WaddonSync'),
-    );
-    if (!await appFolder.exists()) await appFolder.create(recursive: true);
-    return File(p.join(appFolder.path, name));
-  }
+  Future<File> _getLocalFile(String name) => AppPaths.dataFile(name);
 
-  Future<File> _getUpdateStateFile() async =>
-      _getLocalFile('update_state.json');
+  // ---- cards (the skeleton's welcome / updated / update available) ----
 
-  Future<File> _getUpdaterStatusFile() async {
-    final exeDir = Directory(p.dirname(Platform.resolvedExecutable));
-    return File(p.join(exeDir.path, 'waddonsync_update_status.json'));
-  }
-
-  Future<Map<String, dynamic>> _readUpdateState() async {
+  /// First start of this version: "installed" on a fresh PC, "updated" after
+  /// an update. Remembered in update_state.json, so it shows once.
+  Future<void> _welcome(bool isNew) async {
+    final f = await _getLocalFile('update_state.json');
+    Map<String, dynamic> state = {};
     try {
-      final f = await _getUpdateStateFile();
-      if (!await f.exists()) return <String, dynamic>{};
-      final raw = await f.readAsString();
-      final decoded = jsonDecode(raw);
-      if (decoded is Map<String, dynamic>) return decoded;
-      return <String, dynamic>{};
-    } catch (_) {
-      return <String, dynamic>{};
+      if (await f.exists()) state = jsonDecode(await f.readAsString());
+    } catch (_) {}
+    final last = AppVersion.parse(state['lastVersion'] as String?);
+    final current = Updater.current;
+    final updated = isNew
+        ? false
+        : (last == null || last < current)
+        ? true
+        : null;
+    if (last != current) {
+      state['lastVersion'] = '$current';
+      await f.writeAsString(jsonEncode(state), flush: true);
     }
-  }
-
-  Future<void> _writeUpdateState(Map<String, dynamic> state) async {
-    final f = await _getUpdateStateFile();
-    await f.writeAsString(jsonEncode(state), flush: true);
-  }
-
-  Future<Map<String, dynamic>?> _readUpdaterStatus() async {
-    try {
-      final f = await _getUpdaterStatusFile();
-      if (!await f.exists()) return null;
-      final raw = await f.readAsString();
-      final decoded = jsonDecode(raw);
-      if (decoded is Map<String, dynamic>) return decoded;
-      return null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<void> _deleteUpdaterStatusFile() async {
-    try {
-      final f = await _getUpdaterStatusFile();
-      if (await f.exists()) {
-        await f.delete();
-      }
-    } catch (_) {
-      // best effort
-    }
-  }
-
-  Future<void> _initializeUpdateState() async {
-    final state = await _readUpdateState();
-    if (!mounted) return;
-
-    _installedReleaseTag = state['installedReleaseTag'] as String?;
-
-    final pendingTag = state['pendingTag'] as String?;
-    if (pendingTag == null || pendingTag.isEmpty) return;
-
-    final packageInfo = await PackageInfo.fromPlatform();
-    var applied = _isPendingUpdateApplied(
-      packageVersion: packageInfo.version,
-      packageBuild: packageInfo.buildNumber,
-      pendingTag: pendingTag,
-    );
-    var relaunchFailed = false;
-    String? updaterError;
-
-    if (!applied) {
-      final updaterStatus = await _readUpdaterStatus();
-      final statusTag = updaterStatus?['tag'] as String?;
-      final copied = updaterStatus?['copied'] == true;
-      final launched = updaterStatus?['launched'] == true;
-      final error = updaterStatus?['error'] as String?;
-
-      if (statusTag == pendingTag && copied) {
-        applied = true;
-        relaunchFailed = !launched;
-        updaterError = error;
-        await _appendLog(
-          'Pending update confirmed by updater status for $pendingTag '
-          '(launch success: $launched).',
-        );
-      }
-    }
-
-    if (!applied) {
-      await _appendLog(
-        'Update pending marker ignored because running version '
-        '${packageInfo.version}+${packageInfo.buildNumber} does not match pending tag $pendingTag',
-      );
-      state.remove('pendingTag');
-      state.remove('pendingFromVersion');
-      state.remove('pendingNotes');
-      state.remove('pendingName');
-      await _writeUpdateState(state);
-      await _deleteUpdaterStatusFile();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Previous update did not complete. App stayed on current version.',
-          ),
+    if (updated == null || !mounted) return;
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    if (updated) {
+      Toasts.show(
+        'WaddonSync updated!',
+        'Version $current  ·  Click to see what\'s new',
+        ToastOptions(
+          picture: true,
+          onClick: () => Updater.openUrl(Updater.releaseUrl(current)),
+          onRightClick: _showSettings,
         ),
       );
-      return;
+    } else {
+      Toasts.show(
+        'WaddonSync installed!',
+        'Click to open Settings',
+        ToastOptions(picture: true, onClick: _showSettings),
+      );
     }
+  }
 
-    final pendingFrom = state['pendingFromVersion'] as String? ?? 'unknown';
-    final pendingNotes = state['pendingNotes'] as String? ?? '';
-    final pendingName = state['pendingName'] as String? ?? pendingTag;
-
-    state['installedReleaseTag'] = pendingTag;
-    state.remove('pendingTag');
-    state.remove('pendingFromVersion');
-    state.remove('pendingNotes');
-    state.remove('pendingName');
-    await _writeUpdateState(state);
-    await _deleteUpdaterStatusFile();
-    _installedReleaseTag = pendingTag;
-
-    if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Update successful'),
-        content: SizedBox(
-          width: 560,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Version changed: $pendingFrom -> $pendingTag'),
-              const SizedBox(height: 6),
-              Text('Installed release: $pendingTag'),
-              if (relaunchFailed) ...[
-                const SizedBox(height: 8),
-                Text(
-                  updaterError?.isEmpty ?? true
-                      ? 'Update applied, but auto-reopen failed. The app was reopened manually.'
-                      : 'Update applied, but auto-reopen failed: $updaterError',
-                ),
-              ],
-              const SizedBox(height: 8),
-              Text(
-                pendingName,
-                style: const TextStyle(fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Latest changes',
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 8),
-              Flexible(
-                child: SingleChildScrollView(
-                  child: SelectableText(
-                    pendingNotes.isEmpty
-                        ? 'No release notes provided.'
-                        : pendingNotes,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('OK'),
-          ),
-        ],
+  /// A new release: click = update now, right-click = Settings, stays 12 s.
+  void _showUpdateAvailable(Release r) {
+    Toasts.show(
+      'Update available!',
+      'WaddonSync ${r.version}  ·  Click to update now',
+      ToastOptions(
+        picture: true,
+        onClick: _installUpdate,
+        onRightClick: _showSettings,
+        showMs: 12000,
       ),
     );
   }
 
-  bool _isPendingUpdateApplied({
-    required String packageVersion,
-    required String packageBuild,
-    required String pendingTag,
-  }) {
-    final currentSemver = _parseSemverParts(packageVersion);
-    final pendingSemver = _parseSemverParts(pendingTag);
-    if (currentSemver == null || pendingSemver == null) return false;
-
-    // First, support strict semver tags (for example, app 1.2.3 and tag v1.2.3).
-    final exactSemverMatch =
-        currentSemver[0] == pendingSemver[0] &&
-        currentSemver[1] == pendingSemver[1] &&
-        currentSemver[2] == pendingSemver[2];
-    if (exactSemverMatch) return true;
-
-    // Also support release tags that encode build number as the 3rd segment
-    // (for example, tag v1.0.14 for app 1.0.0+14).
-    final currentBuild = int.tryParse(packageBuild);
-    if (currentBuild == null) return false;
-
-    return currentSemver[0] == pendingSemver[0] &&
-        currentSemver[1] == pendingSemver[1] &&
-        currentSemver[2] == 0 &&
-        currentBuild == pendingSemver[2];
-  }
-
-  List<int>? _parseSemverParts(String input) {
-    final m = RegExp(r'v?(\d+)\.(\d+)\.(\d+)').firstMatch(input);
-    if (m == null) return null;
-    return [
-      int.parse(m.group(1)!),
-      int.parse(m.group(2)!),
-      int.parse(m.group(3)!),
-    ];
-  }
-
-  // Very simple Windows auto-detect: check common Program Files locations
-  void _attemptAutoDetect() {
-    if (wowRootPath != null) return;
-    final pf = Platform.environment['ProgramFiles'] ?? r'C:\Program Files';
-    final pfx86 =
-        Platform.environment['ProgramFiles(x86)'] ?? r'C:\Program Files (x86)';
-    for (final base in [pf, pfx86]) {
-      final wowRoot = p.join(base, 'World of Warcraft');
-      if (Directory(wowRoot).existsSync()) {
-        setState(() => _setWowRoot(wowRoot));
-        return;
-      }
+  Future<void> _installUpdate() async {
+    if (TaskController.busy) {
+      Toasts.notice(
+        'Finish the backup or restore first, then update.',
+        kind: ToastKind.warning,
+      );
+      return;
     }
+    Toasts.show(
+      'Updating WaddonSync...',
+      'It restarts by itself in a moment',
+      ToastOptions(onRightClick: _showSettings),
+    );
+    final err = await _updater.install();
+    if (err != null) Toasts.notice(err, kind: ToastKind.error);
   }
 
-  // Move any existing temp zips into the WaddonSync app folder (best-effort)
-  Future<void> _migrateOldTempZips() async {
-    try {
-      final pattern = RegExp(
-        r'^waddonsync_backup_.*\.(zip|7z)\$',
-        caseSensitive: false,
-      );
-      final tempDir = Directory.systemTemp;
-      await for (final entity in tempDir.list(
-        recursive: false,
-        followLinks: false,
-      )) {
-        if (entity is File && pattern.hasMatch(p.basename(entity.path))) {
-          final dest = await _getLocalFile(p.basename(entity.path));
-          if (!await dest.exists()) {
-            await entity.copy(dest.path);
-            await entity.delete();
-            setState(() => lastZipPath ??= dest.path);
-          }
-        }
+  /// Finds WoW folders on every drive when none is set yet.
+  /// Runs once per install (and for copies updated from 1.1, which knew one
+  /// folder only), then only when asked.
+  Future<void> _attemptAutoDetect({bool force = false}) async {
+    if (_scannedDrives && !force) return;
+    final found = await findWowRoots();
+    if (!mounted) return;
+    var added = 0;
+    final before = detectedFlavors.map((f) => f.folder).toSet();
+    setState(() {
+      for (final r in found) {
+        added += _addWowRoot(r);
       }
-
-      // Ensure lastZipPath points to the most recent zip in the app folder if any
-      final appDir = await getApplicationSupportDirectory();
-      // support root might be something like ...\Roaming\com.example, put our files under com.waddonsync/WaddonSync
-      final folder = Directory(
-        p.join(appDir.parent.path, 'com.waddonsync', 'WaddonSync'),
+    });
+    _scannedDrives = true;
+    await _saveSettings();
+    if (!force && added > 0 && before.isNotEmpty) {
+      final news = detectedFlavors.where((f) => !before.contains(f.folder));
+      Toasts.notice(
+        'Also found ${news.map((f) => '${f.label} (${f.root})').join(', ')}.',
+        title: 'More game versions found',
       );
-      if (await folder.exists()) {
-        final zips = folder.listSync().whereType<File>().where((f) {
-          final ext = p.extension(f.path).toLowerCase();
-          return ext == '.zip' || ext == '.7z';
-        }).toList();
-        zips.sort(
-          (a, b) => b.statSync().modified.compareTo(a.statSync().modified),
-        );
-        if (zips.isNotEmpty) setState(() => lastZipPath = zips.first.path);
-      }
-    } catch (e) {
-      // ignore migration failures
+    }
+    if (force) {
+      Toasts.notice(
+        added > 0
+            ? 'Found $added new game version${added == 1 ? '' : 's'}.'
+            : found.isEmpty
+            ? 'No World of Warcraft folder found. Add it by hand.'
+            : 'Nothing new: every WoW folder found is already listed.',
+        kind: found.isEmpty ? ToastKind.warning : ToastKind.info,
+      );
     }
   }
 
@@ -493,8 +348,7 @@ class _HomePageState extends State<HomePage> {
     try {
       final f = await _getLocalFile('settings.json');
       if (!await f.exists()) return;
-      final s = await f.readAsString();
-      final m = json.decode(s) as Map<String, dynamic>;
+      final m = json.decode(await f.readAsString()) as Map<String, dynamic>;
       setState(() {
         includeSavedVars = (m['includeSavedVars'] as bool?) ?? includeSavedVars;
         includeConfig = (m['includeConfig'] as bool?) ?? includeConfig;
@@ -503,23 +357,31 @@ class _HomePageState extends State<HomePage> {
         interfaceAddonsOnly =
             (m['interfaceAddonsOnly'] as bool?) ?? interfaceAddonsOnly;
         excludeCaches = (m['excludeCaches'] as bool?) ?? excludeCaches;
+        _scannedDrives = (m['scannedDrives'] as bool?) ?? false;
         final savedFlavors = m['selectedFlavors'] as List?;
         if (savedFlavors != null) {
           _selectedFlavorFolders = savedFlavors.cast<String>().toSet();
         }
-        final savedRoot = m['wowRootPath'] as String?;
-        if (savedRoot != null) {
-          _setWowRoot(savedRoot);
-        } else {
-          _rescanFlavors();
+        // 1.1 kept one folder (wowRootPath); 1.2 keeps a list.
+        final roots =
+            (m['wowRoots'] as List?)?.cast<String>() ??
+            [if (m['wowRootPath'] is String) m['wowRootPath'] as String];
+        wowRoots = [];
+        for (final r in roots) {
+          final root = normalizeWowRoot(r);
+          if (!wowRoots.any((x) => samePath(x, root))) wowRoots.add(root);
         }
+        _rescanFlavors();
       });
     } catch (e) {
-      // ignore
+      await _appendLog('Could not read settings: $e');
+    } finally {
+      _settingsLoaded = true;
     }
   }
 
-  Future<void> _saveSettings({bool showSnack = true}) async {
+  Future<void> _saveSettings() async {
+    if (!_settingsLoaded) return;
     try {
       final f = await _getLocalFile('settings.json');
       final obj = {
@@ -529,21 +391,13 @@ class _HomePageState extends State<HomePage> {
         'includeInterface': includeInterface,
         'interfaceAddonsOnly': interfaceAddonsOnly,
         'excludeCaches': excludeCaches,
-        'wowRootPath': wowRootPath,
+        'wowRoots': wowRoots,
+        'scannedDrives': _scannedDrives,
         'selectedFlavors': selectedFlavorFolders.toList(),
       };
       await f.writeAsString(json.encode(obj));
-      if (!mounted) return;
-      if (showSnack) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Settings saved')));
-      }
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Failed to save settings: $e')));
+      Toasts.notice('Could not save settings: $e', kind: ToastKind.error);
     }
   }
 
@@ -568,8 +422,9 @@ class _HomePageState extends State<HomePage> {
       if (!ok) {
         _clearTask();
         if (!mounted) return null;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not connect to Google Drive.')),
+        Toasts.notice(
+          'Could not connect to Google Drive.',
+          kind: ToastKind.error,
         );
         return null;
       }
@@ -761,21 +616,6 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<void> _logAppVersionOnStartup() async {
-    try {
-      final info = await PackageInfo.fromPlatform();
-      final hint = 'v${info.version}+${info.buildNumber}';
-      if (mounted) {
-        setState(() => _appVersionHint = hint);
-      }
-      await _appendLog(
-        'App launch version: ${info.version}+${info.buildNumber}',
-      );
-    } catch (e) {
-      await _appendLog('Failed to read app version at launch: $e');
-    }
-  }
-
   // Clear the live app log (truncate)
   Future<void> _clearLogs() async {
     try {
@@ -826,430 +666,728 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> pickWowRootFolder() async {
     final result = await FilePicker.platform.getDirectoryPath(
-      dialogTitle: 'Select World of Warcraft root folder',
+      dialogTitle: 'Select a World of Warcraft folder',
     );
     if (result == null) return;
-    setState(() {
-      // A newly picked folder starts with all of its versions selected.
-      _selectedFlavorFolders = null;
-      _applyFlavorFolders = null;
-      _setWowRoot(result);
-    });
-    await _saveSettings(showSnack: false);
+    final root = normalizeWowRoot(result);
+    if (wowRoots.any((r) => samePath(r, root))) {
+      Toasts.notice('This folder is already in the list.');
+      return;
+    }
+    if (detectWowFlavors(root).isEmpty) {
+      Toasts.notice(
+        'No game version found in $root. Pick the "World of Warcraft" '
+        'folder that holds _retail_, _classic_...',
+        kind: ToastKind.warning,
+      );
+      return;
+    }
+    late int added;
+    setState(() => added = _addWowRoot(root));
+    await _saveSettings();
+    Toasts.notice(
+      added > 0
+          ? 'Added $added game version${added == 1 ? '' : 's'} from $root.'
+          : 'Folder added. Its game versions were already listed from another folder.',
+    );
   }
 
-  Future<File> createZip() async {
+  String get _versionsLabel => selectedFlavors.map((f) => f.label).join(', ');
+
+  /// Builds the backup archive, reporting progress on [task] steps
+  /// [copyStep] (collect files) and [copyStep] + 1 (compress).
+  Future<BackupBuildResult> _buildBackup(
+    TaskController task,
+    int copyStep,
+  ) async {
     final flavors = selectedFlavors;
-    if (flavors.isEmpty) {
-      throw Exception('No game version selected');
-    }
-    setState(() => isWorking = true);
-    if (_taskLabel.isEmpty) _setTask('Compressing backup...');
+    if (flavors.isEmpty) throw TaskFailure('No game version is selected.');
+    final timestamp = DateTime.now().toIso8601String().replaceAll(':', '-');
+    final args = <String, dynamic>{
+      'flavors': flavors.map((f) => f.toArgs()).toList(),
+      'includeSavedVars': includeSavedVars,
+      'includeConfig': includeConfig,
+      'includeBindings': includeBindings,
+      'includeInterface': includeInterface,
+      'interfaceAddonsOnly': interfaceAddonsOnly,
+      'excludeCaches': excludeCaches,
+      'meta': jsonEncode({
+        'backupId': const Uuid().v4(),
+        'timestamp': timestamp,
+        'formatVersion': 2,
+        'flavors': flavors.map((f) => f.folder).toList(),
+      }),
+    };
+    await _appendLog('Backing up: $_versionsLabel');
+    task.step(copyStep, detail: 'Listing files...');
+    final out = await _getLocalFile('waddonsync_backup_$timestamp');
     try {
-      final timestamp = DateTime.now().toIso8601String().replaceAll(':', '-');
-      final args = <String, dynamic>{
-        'flavors': flavors.map((f) => f.toArgs()).toList(),
-        'includeSavedVars': includeSavedVars,
-        'includeConfig': includeConfig,
-        'includeBindings': includeBindings,
-        'includeInterface': includeInterface,
-        'interfaceAddonsOnly': interfaceAddonsOnly,
-        'excludeCaches': excludeCaches,
-        'meta': jsonEncode({
-          'backupId': const Uuid().v4(),
-          'timestamp': timestamp,
-          'formatVersion': 2,
-          'flavors': flavors.map((f) => f.folder).toList(),
-        }),
-      };
-      await _appendLog('Backing up: ${flavors.map((f) => f.label).join(', ')}');
-
-      final compressionService = CompressionService(_appendLog);
-      final exe = await compressionService.find7zipExecutable();
-      if (exe != null) {
-        await _appendLog('7-Zip found, creating 7z archive directly...');
-        final tempDirPath = await compute(prepareTempDirFor7z, args);
-        final outPath = (await _getLocalFile(
-          'waddonsync_backup_$timestamp.7z',
-        )).path;
-        final outFile = await compressionService.create7zArchive(
-          timestamp: timestamp,
-          exe7z: exe,
-          tempDirPath: tempDirPath,
-          outputPath: outPath,
+      final result = await buildBackupArchive(
+        args: args,
+        outputPathNoExt: out.path,
+        log: _appendLog,
+        onProgress: (stage, fraction, detail) {
+          if (stage == 'copy') {
+            task.progress(fraction, detail: detail);
+          } else if (task.currentStep != copyStep + 1) {
+            task.step(copyStep + 1, detail: detail, progress: fraction);
+          } else {
+            task.progress(fraction, detail: detail);
+          }
+        },
+      );
+      if (result.fileCount == 0) {
+        throw TaskFailure(
+          'Nothing to back up: the selected options found no files.',
         );
-        if (outFile != null) {
-          await _pruneLocalBackups(outFile.parent);
-          setState(() => lastZipPath = outFile.path);
-          return outFile;
-        }
-        await _appendLog('7-Zip creation failed, falling back to ZIP...');
       }
-
-      final outFile = await _getLocalFile('waddonsync_backup_$timestamp.zip');
-      final zipBytes = await compute(performZip, args);
-      await outFile.writeAsBytes(zipBytes, flush: true);
-      await _pruneLocalBackups(outFile.parent);
-      setState(() => lastZipPath = outFile.path);
-      return outFile;
-    } finally {
-      if (mounted) setState(() => isWorking = false);
+      await _pruneLocalBackups(result.file.parent);
+      if (mounted) setState(() => lastZipPath = result.file.path);
+      return result;
+    } on TaskFailure {
+      rethrow;
+    } catch (e) {
+      await _appendLog('Backup failed: $e');
+      throw TaskFailure('The backup could not be made.', details: '$e');
     }
   }
 
+  List<String> _skippedLines(BackupBuildResult b) => b.skipped.isEmpty
+      ? const []
+      : [
+          '${b.skipped.length} file${b.skipped.length == 1 ? ' was' : 's were'} '
+              'left out: they changed while copying (an addon updating?). '
+              'The log lists them.',
+        ];
+
+  /// "Create backup": a local backup on this PC.
   Future<void> handleCreateZip() async {
-    if (wowRootPath == null) return;
-    try {
-      final zip = await createZip();
-      _clearTask();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Backup created: ${p.basename(zip.path)}')),
-      );
-
-      // Ask user if they want to upload
-      if (!mounted) return;
-      final upload = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Upload backup?'),
-          content: Text(
-            'Backup created successfully: ${p.basename(zip.path)}\n\nWould you like to upload it to Google Drive?',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('Not now'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('Upload'),
-            ),
+    if (!hasWowFolder || selectedFlavors.isEmpty) return;
+    await runBlockingTask<void>(
+      context,
+      title: 'Backing up',
+      steps: const ['Collect the files', 'Compress the backup'],
+      body: (task) async {
+        final b = await _buildBackup(task, 0);
+        task.succeed(
+          'Backup saved on this PC.',
+          lines: [
+            '${_versionsLabel.ifEmpty('Backup')} · ${b.fileCount} files · '
+                '${_sizeLabel(await b.file.length())}',
+            ..._skippedLines(b),
           ],
-        ),
-      );
-
-      if (upload == true) {
-        if (!mounted) return;
-        await uploadFileAndRegister(
-          zip,
-          versionsLabel: selectedFlavors.map((f) => f.label).join(', '),
+          warning: b.skipped.isNotEmpty,
         );
-      }
-    } catch (e) {
-      _clearTask();
-      await _appendLog('Error while zipping: $e');
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Error while zipping: $e')));
-    }
+      },
+    );
   }
 
+  /// "Back up to Google Drive": pick the save slot first, then everything
+  /// runs behind the blocking dialog until it is checked online.
   Future<void> handleUploadAndRegister() async {
-    if (wowRootPath == null) return;
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      // Choose the save slot first so the user can walk away during the work.
-      final slot = await _pickSaveSlot();
-      if (slot == null || !mounted) return;
-      _setTask('Step 1 of 2 · Compressing backup...');
-      final zip = await createZip();
-      if (!mounted) return;
-      await uploadFileAndRegister(
-        zip,
-        slot: slot,
-        stepPrefix: 'Step 2 of 2 · ',
-        versionsLabel: selectedFlavors.map((f) => f.label).join(', '),
-      );
-    } catch (e) {
-      _clearTask();
-      await _appendLog('Error while uploading/registering: $e');
-      setState(() => isWorking = false);
-      messenger.hideCurrentSnackBar();
-      messenger.showSnackBar(SnackBar(content: Text('Error: $e')));
-    }
+    if (!hasWowFolder || selectedFlavors.isEmpty) return;
+    final slot = await _pickSaveSlot();
+    if (slot == null || !mounted) return;
+    await runBlockingTask<void>(
+      context,
+      title: 'Backing up to Google Drive',
+      steps: const [
+        'Collect the files',
+        'Compress the backup',
+        'Connect to Google Drive',
+        'Upload',
+        'Check the save on Google Drive',
+      ],
+      body: (task) async {
+        final b = await _buildBackup(task, 0);
+        final lines = await _uploadAndCheck(
+          task,
+          b.file,
+          slot: slot,
+          firstStep: 2,
+          versionsLabel: _versionsLabel,
+        );
+        task.succeed(
+          slot.fileId == null
+              ? 'Saved on Google Drive in a new slot, and checked.'
+              : 'Save overwritten on Google Drive, and checked.',
+          lines: [...lines, ..._skippedLines(b)],
+          warning: b.skipped.isNotEmpty,
+        );
+      },
+    );
   }
 
-  Future<void> uploadLatestAndRegister() async {
-    final messenger = ScaffoldMessenger.of(context);
-    if (lastZipPath == null) {
-      if (!mounted) return;
-      messenger.showSnackBar(
-        const SnackBar(content: Text('No ZIP available. Create a ZIP first.')),
-      );
-      return;
-    }
-    final f = File(lastZipPath!);
-    if (!await f.exists()) {
-      if (!mounted) return;
-      messenger.showSnackBar(
-        const SnackBar(
-          content: Text('Latest ZIP is missing. Please create a ZIP.'),
-        ),
-      );
-      return;
-    }
-    await uploadFileAndRegister(f);
-  }
-
+  /// Uploads an existing backup file (from Manage backups).
   Future<void> uploadFileAndRegister(
     File zip, {
     _SaveSlot? slot,
-    String stepPrefix = '',
     String? versionsLabel,
   }) async {
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      slot ??= await _pickSaveSlot();
-      if (slot == null || !mounted) {
-        _clearTask();
-        return;
-      }
-      final chosen = slot;
-      messenger.hideCurrentSnackBar();
-      setState(() => isWorking = true);
-      _setTask('${stepPrefix}Connecting to Google Drive...');
-      // quick network check to provide clearer feedback before attempting upload
-      final netOk = await _checkNetwork(host: 'www.google.com');
-      if (!netOk) {
-        final err =
-            'Network unreachable: could not connect to the internet (check internet connection, firewall, or proxy).';
-        await _appendLog('Upload network check failed: $err');
-        _clearTask();
-        messenger.hideCurrentSnackBar();
-        if (!mounted) return;
-        showDialog<void>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Network error'),
-            content: SelectableText(err),
-            actions: [
-              TextButton(
-                onPressed: () {
-                  Navigator.of(ctx).pop();
-                  uploadFileAndRegister(
-                    zip,
-                    slot: chosen,
-                    versionsLabel: versionsLabel,
-                  );
-                },
-                child: const Text('Retry'),
-              ),
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(),
-                child: const Text('Close'),
-              ),
-            ],
-          ),
+    slot ??= await _pickSaveSlot();
+    if (slot == null || !mounted) return;
+    final chosen = slot;
+    await runBlockingTask<void>(
+      context,
+      title: 'Uploading to Google Drive',
+      steps: const [
+        'Connect to Google Drive',
+        'Upload',
+        'Check the save on Google Drive',
+      ],
+      body: (task) async {
+        final lines = await _uploadAndCheck(
+          task,
+          zip,
+          slot: chosen,
+          firstStep: 0,
+          versionsLabel: versionsLabel,
         );
-        setState(() => isWorking = false);
-        return;
-      }
+        task.succeed(
+          chosen.fileId == null
+              ? 'Saved on Google Drive in a new slot, and checked.'
+              : 'Save overwritten on Google Drive, and checked.',
+          lines: lines,
+        );
+      },
+    );
+  }
 
-      final totalMb = (await zip.length()) / (1024 * 1024);
-      _lastProgressPct = -1;
-      final uploadResult = await uploadToDrive(
-        zip,
-        overwriteFileId: chosen.fileId,
-        versionsLabel: versionsLabel,
-        onProgress: (sent, total) {
-          final pct = total > 0 ? sent / total : 0.0;
-          final whole = (pct * 100).floor();
-          if (whole == _lastProgressPct) return;
-          _lastProgressPct = whole;
-          final sentMb = sent / (1024 * 1024);
-          _setTask(
-            '${stepPrefix}Uploading to Google Drive · $whole% '
-            '(${sentMb.toStringAsFixed(0)} / ${totalMb.toStringAsFixed(0)} MB)',
-            progress: pct,
-          );
-        },
+  /// Connect, upload with progress, then read the file back from Drive and
+  /// compare size and MD5 with the local file. Returns summary lines.
+  Future<List<String>> _uploadAndCheck(
+    TaskController task,
+    File zip, {
+    required _SaveSlot slot,
+    required int firstStep,
+    String? versionsLabel,
+  }) async {
+    task.step(firstStep, detail: 'Signing in...');
+    if (!await _checkNetwork(host: 'www.googleapis.com')) {
+      throw TaskFailure(
+        'No connection to Google Drive. Check your internet connection, '
+        'then press Retry.',
       );
-      _clearTask();
-      setState(() => isWorking = false);
+    }
+    _driveService ??= GoogleDriveService(_appendLog);
+    if (!await _driveService!.initialize()) {
+      throw TaskFailure(
+        'Could not sign in to Google Drive. Press Retry to sign in again.',
+      );
+    }
 
-      if (uploadResult == null || uploadResult['fileId'] == null) {
-        final err = uploadResult?['error'] ?? 'Upload failed (unknown error)';
-        await _appendLog('Upload failed for ${zip.path}: $err');
-        messenger.hideCurrentSnackBar();
-        if (!mounted) return;
-        showDialog<void>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Upload failed'),
-            content: SelectableText(err),
-            actions: [
-              TextButton(
-                onPressed: () {
-                  Navigator.of(ctx).pop();
-                  uploadFileAndRegister(
-                    zip,
-                    slot: chosen,
-                    versionsLabel: versionsLabel,
-                  );
-                },
-                child: const Text('Retry'),
-              ),
-              TextButton(
-                onPressed: () async {
-                  await Clipboard.setData(ClipboardData(text: err));
-                  if (!mounted) return;
-                  Navigator.of(context).pop();
-                },
-                child: const Text('Copy error'),
-              ),
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(),
-                child: const Text('Close'),
-              ),
-            ],
-          ),
+    final total = await zip.length();
+    final totalMb = total / (1024 * 1024);
+    task.step(firstStep + 1, detail: 'Starting upload...', progress: 0);
+    final localMd5 = fileMd5(zip.path); // runs while uploading
+    final result = await _driveService!.uploadFile(
+      zip,
+      overwriteFileId: slot.fileId,
+      versionsLabel: versionsLabel,
+      onProgress: (sent, all) {
+        final f = all > 0 ? sent / all : 0.0;
+        task.progress(
+          // the last chunk is acknowledged after the file is read: hold 99 %
+          f >= 1 ? 0.99 : f,
+          detail:
+              '${(sent / (1024 * 1024)).toStringAsFixed(1)} / '
+              '${totalMb.toStringAsFixed(1)} MB',
         );
-        return;
-      }
+      },
+    );
+    final fileId = result?['fileId'];
+    if (fileId == null) {
+      throw TaskFailure(
+        'The upload did not finish. Nothing was changed on Google Drive '
+        'unless it said so. Press Retry.',
+        details: result?['error'],
+      );
+    }
+    task.progress(1, detail: 'Uploaded');
 
-      final fileId = uploadResult['fileId']!;
-      final fileName = uploadResult['fileName'] ?? 'backup.zip';
+    task.step(
+      firstStep + 2,
+      detail: 'Reading the save back from Google Drive...',
+    );
+    final info = await _driveService!.fileInfo(fileId);
+    if (info == null || info.trashed) {
+      throw TaskFailure(
+        'Google Drive does not show the save. Press Retry to upload again.',
+      );
+    }
+    final md5Local = await localMd5;
+    if (info.size != total || (info.md5 != null && info.md5 != md5Local)) {
+      await _appendLog(
+        'Check failed: Drive size ${info.size} md5 ${info.md5}, '
+        'local size $total md5 $md5Local',
+      );
+      throw TaskFailure(
+        'The copy on Google Drive does not match this backup '
+        '(${_sizeLabel(info.size)} online, ${_sizeLabel(total)} here). '
+        'Press Retry to upload it again.',
+      );
+    }
+    await _appendLog(
+      'Upload checked on Drive: $fileId (${info.size} bytes, md5 ${info.md5})',
+    );
+    return [
+      '${versionsLabel?.ifEmpty('Backup') ?? 'Backup'} · ${_sizeLabel(total)}',
+      info.md5 != null
+          ? 'Same size and checksum as the backup on this PC.'
+          : 'Same size as the backup on this PC.',
+    ];
+  }
 
-      await _appendLog('Upload successful! File ID: $fileId');
+  // ---- Settings (the skeleton's layout: header + credit, cards, Advanced) ----
 
-      // Copy file ID to clipboard for convenience
-      await Clipboard.setData(ClipboardData(text: fileId));
-      if (!mounted) return;
-      final msg = chosen.fileId == null
-          ? 'Saved to a new slot on Google Drive.'
-          : 'Save overwritten on Google Drive.';
-      messenger.hideCurrentSnackBar();
-      messenger.showSnackBar(SnackBar(content: Text(msg)));
+  bool _settingsOpen = false;
 
-      // show dialog with file info
-      if (!mounted) return;
-      showDialog<void>(
+  Future<void> _showSettings() async {
+    if (_settingsOpen || !mounted) return;
+    _settingsOpen = true;
+    if (_updater.available == null) unawaited(_updater.check(quiet: true));
+    var advanced = false;
+    var confirmUninstall = false;
+    var uninstalling = false;
+    Future<bool> signedIn =
+        _driveService?.isAuthenticated() ?? Future.value(false);
+    try {
+      await showDialog<void>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Upload complete'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('File uploaded to Google Drive:'),
-              const SizedBox(height: 8),
-              const Text(
-                'File Name:',
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
-              SelectableText(fileName),
-              const SizedBox(height: 8),
-              const Text(
-                'File ID:',
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
-              SelectableText(fileId),
-              const SizedBox(height: 12),
-              const Text(
-                'Your backup is stored in the "WaddonSync Backups" folder in Google Drive.',
-                style: TextStyle(fontSize: 12, fontStyle: FontStyle.italic),
-              ),
-            ],
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setLocal) => ListenableBuilder(
+            listenable: _updater,
+            builder: (ctx, _) {
+              final c = Palette.of(ctx);
+              final up = _updater;
+              final badge = up.installing
+                  ? 'Updating... ${up.percent}%'
+                  : up.available != null
+                  ? 'Update available: ${up.available!.version}'
+                  : null;
+              final updateButtonText = up.installing
+                  ? 'Updating... ${up.percent}%'
+                  : up.checking
+                  ? 'Checking...'
+                  : up.available != null
+                  ? 'Update to ${up.available!.version}'
+                  : 'Check for updates';
+              final updateHint =
+                  up.error ??
+                  (up.installing
+                      ? 'Downloading from GitHub. WaddonSync restarts by itself.'
+                      : up.available != null
+                      ? 'Version ${up.available!.version} is ready to install.'
+                      : up.upToDate
+                      ? 'You have the latest version.'
+                      : 'Updates come from the WaddonSync releases on GitHub.');
+
+              Widget driveCard() => Section(
+                title: 'Google Drive',
+                info:
+                    'Saves go to the "WaddonSync Backups" folder of your Google '
+                    'Drive. Only WaddonSync\'s own files can be seen by the app.',
+                child: FutureBuilder<bool>(
+                  future: signedIn,
+                  builder: (ctx, snap) {
+                    final yes = snap.data ?? false;
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              yes ? Icons.cloud_done : Icons.cloud_off,
+                              size: 18,
+                              color: yes ? Palette.success : c.textSecondary,
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              !snap.hasData
+                                  ? 'Checking...'
+                                  : yes
+                                  ? 'Signed in'
+                                  : 'Not signed in',
+                              style: TextStyle(color: c.text),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            OutlinedButton(
+                              onPressed: _openDriveFolder,
+                              child: const Text('Open my Drive'),
+                            ),
+                            OutlinedButton(
+                              onPressed: () async {
+                                await _driveService?.logout();
+                                _driveService = GoogleDriveService(_appendLog);
+                                final ok = await _driveService!.initialize();
+                                Toasts.notice(
+                                  ok
+                                      ? 'Signed in to Google Drive.'
+                                      : 'Google sign-in did not finish.',
+                                  kind: ok
+                                      ? ToastKind.success
+                                      : ToastKind.error,
+                                );
+                                setLocal(() => signedIn = Future.value(ok));
+                              },
+                              child: Text(yes ? 'Sign in again' : 'Sign in'),
+                            ),
+                            if (yes)
+                              TextButton(
+                                onPressed: () async {
+                                  await _driveService?.logout();
+                                  Toasts.notice('Signed out of Google Drive.');
+                                  setLocal(
+                                    () => signedIn = Future.value(false),
+                                  );
+                                },
+                                child: const Text('Sign out'),
+                              ),
+                          ],
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              );
+
+              Widget backupsCard() => Section(
+                title: 'Backups on this PC',
+                info:
+                    'WaddonSync keeps your two newest backups on this PC, '
+                    'next to its settings.',
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton(
+                      onPressed: _openLocalBackupFolder,
+                      child: const Text('Open the backup folder'),
+                    ),
+                  ],
+                ),
+              );
+
+              Widget updatesCard() => Section(
+                title: 'Updates',
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          'Version ${Updater.current}',
+                          style: TextStyle(color: c.text),
+                        ),
+                        const Spacer(),
+                        if (up.available != null)
+                          FilledButton(
+                            onPressed: up.installing ? null : _installUpdate,
+                            child: Text(updateButtonText),
+                          )
+                        else
+                          OutlinedButton(
+                            onPressed: up.checking || up.installing
+                                ? null
+                                : () => _updater.check(),
+                            child: Text(updateButtonText),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      updateHint,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: up.error != null
+                            ? Palette.error
+                            : c.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+
+              Widget logCard() => Section(
+                title: 'Log',
+                info:
+                    'What WaddonSync did, step by step. Useful when something fails.',
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton(
+                      onPressed: _showLiveLog,
+                      child: const Text('Show the log'),
+                    ),
+                  ],
+                ),
+              );
+
+              Widget uninstallCard() => Section(
+                title: 'Uninstall',
+                child: !confirmUninstall
+                    ? Align(
+                        alignment: Alignment.centerLeft,
+                        child: OutlinedButton(
+                          onPressed: () =>
+                              setLocal(() => confirmUninstall = true),
+                          child: const Text('Uninstall...'),
+                        ),
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'This removes WaddonSync from this PC: the app, its '
+                            'Start menu entry, its settings, the Google sign-in, '
+                            'the backup copies kept on this PC and its temporary '
+                            'files.',
+                            style: TextStyle(color: c.text),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'Your saves on Google Drive and your WoW addons and '
+                            'settings stay.',
+                            style: TextStyle(
+                              color: c.textSecondary,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Row(
+                            children: [
+                              OutlinedButton(
+                                autofocus: true,
+                                onPressed: uninstalling
+                                    ? null
+                                    : () => setLocal(
+                                        () => confirmUninstall = false,
+                                      ),
+                                child: const Text('Cancel'),
+                              ),
+                              const SizedBox(width: 8),
+                              FilledButton(
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: Palette.error,
+                                  foregroundColor: Colors.white,
+                                ),
+                                onPressed: uninstalling
+                                    ? null
+                                    : () async {
+                                        setLocal(() => uninstalling = true);
+                                        final err = await Uninstaller.run(
+                                          _appendLog,
+                                        );
+                                        if (err != null) {
+                                          Toasts.notice(
+                                            err,
+                                            kind: ToastKind.error,
+                                          );
+                                          setLocal(() => uninstalling = false);
+                                        }
+                                      },
+                                child: Text(
+                                  uninstalling
+                                      ? 'Removing...'
+                                      : 'Remove WaddonSync',
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+              );
+
+              return Dialog(
+                insetPadding: const EdgeInsets.all(24),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxWidth: 760,
+                    maxHeight: 680,
+                  ),
+                  child: Container(
+                    color: c.window,
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Image.asset(
+                                'assets/icon.png',
+                                width: 36,
+                                height: 36,
+                              ),
+                              const SizedBox(width: 12),
+                              Text(
+                                'Settings',
+                                style: TextStyle(
+                                  fontSize: 26,
+                                  fontWeight: FontWeight.w600,
+                                  color: c.text,
+                                ),
+                              ),
+                              const Spacer(),
+                              const CreditBadge(),
+                              const SizedBox(width: 8),
+                              IconButton(
+                                tooltip: 'Close',
+                                icon: const Icon(Icons.close),
+                                onPressed: () => Navigator.of(ctx).pop(),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 20),
+                          _twoColumns(driveCard(), backupsCard()),
+                          const SizedBox(height: 18),
+                          Row(
+                            children: [
+                              MouseRegion(
+                                cursor: SystemMouseCursors.click,
+                                child: GestureDetector(
+                                  onTap: () =>
+                                      setLocal(() => advanced = !advanced),
+                                  child: Text(
+                                    advanced
+                                        ? 'Hide advanced settings ▴'
+                                        : 'Advanced settings ▾',
+                                    style: TextStyle(
+                                      color: c.text,
+                                      fontSize: 14,
+                                      decoration: TextDecoration.underline,
+                                      decorationColor: c.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (badge != null && !advanced) ...[
+                                const SizedBox(width: 12),
+                                Pill(
+                                  badge,
+                                  dot: c.accent,
+                                  onTap: () => setLocal(() => advanced = true),
+                                ),
+                              ],
+                            ],
+                          ),
+                          if (advanced) ...[
+                            const SizedBox(height: 16),
+                            _twoColumns(
+                              Column(
+                                children: [
+                                  updatesCard(),
+                                  const SizedBox(height: 16),
+                                  uninstallCard(),
+                                ],
+                              ),
+                              logCard(),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
           ),
-          actions: [
-            TextButton(
-              onPressed: () async {
-                await Clipboard.setData(ClipboardData(text: fileId));
-                if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('File ID copied to clipboard')),
-                );
-              },
-              child: const Text('Copy File ID'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('Close'),
-            ),
-          ],
         ),
       );
-    } catch (e) {
-      _clearTask();
-      await _appendLog('Error while uploading: $e');
-      setState(() => isWorking = false);
-      messenger.hideCurrentSnackBar();
-      messenger.showSnackBar(SnackBar(content: Text('Error: $e')));
+    } finally {
+      _settingsOpen = false;
     }
   }
 
-  void _showGoogleDriveSettings() {
-    showDialog<void>(
+  Widget _twoColumns(Widget a, Widget b) => LayoutBuilder(
+    builder: (ctx, box) => box.maxWidth < 620
+        ? Column(children: [a, const SizedBox(height: 16), b])
+        : Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(child: a),
+              const SizedBox(width: 16),
+              Expanded(child: b),
+            ],
+          ),
+  );
+
+  void _showLiveLog() {
+    showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Google Drive Settings'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
+      isScrollControlled: true,
+      builder: (ctx) => SizedBox(
+        height: MediaQuery.of(ctx).size.height * 0.6,
+        child: Column(
           children: [
-            const Text(
-              'Your backups are stored in a "WaddonSync Backups" folder in your Google Drive.',
+            Padding(
+              padding: const EdgeInsets.all(8.0),
+              child: Row(
+                children: [
+                  const Text(
+                    'Log',
+                    style: TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
+                  ),
+                  const Spacer(),
+                  TextButton(
+                    onPressed: () async {
+                      await Clipboard.setData(
+                        ClipboardData(text: _liveLogs.join()),
+                      );
+                      Toasts.notice('Log copied to the clipboard.');
+                    },
+                    child: const Text('Copy all'),
+                  ),
+                  TextButton(
+                    onPressed: () async {
+                      final f = await _getLogFile();
+                      await Process.run('explorer', [
+                        '/select,',
+                        p.normalize(f.path),
+                      ]);
+                    },
+                    child: const Text('Open the log file'),
+                  ),
+                  TextButton(
+                    onPressed: () async {
+                      await _clearLogs();
+                      setState(() => _liveLogs.clear());
+                    },
+                    child: const Text('Clear'),
+                  ),
+                  TextButton(
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    child: const Text('Close'),
+                  ),
+                ],
+              ),
             ),
-            const SizedBox(height: 16),
-            FilledButton.icon(
-              icon: const Icon(Icons.open_in_new),
-              label: const Text('Open my Drive'),
-              onPressed: () {
-                Navigator.of(ctx).pop();
-                _openDriveFolder();
-              },
+            const Divider(height: 4),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8.0),
+                child: StreamBuilder<String>(
+                  stream: _logController?.stream,
+                  builder: (context, snapshot) => ListView.builder(
+                    controller: _logScrollController,
+                    itemCount: _liveLogs.length,
+                    itemBuilder: (ctx2, idx) => Text(
+                      _liveLogs[idx],
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ),
+              ),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () async {
-              Navigator.of(ctx).pop();
-
-              // Log out from Google Drive
-              if (_driveService != null) {
-                await _driveService!.logout();
-                if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Logged out from Google Drive')),
-                );
-              }
-            },
-            child: const Text('Logout'),
-          ),
-          TextButton(
-            onPressed: () async {
-              Navigator.of(ctx).pop();
-
-              // Re-authenticate with Google Drive
-              if (_driveService != null) {
-                await _driveService!.logout();
-              }
-              _driveService = GoogleDriveService(_appendLog);
-              final success = await _driveService!.initialize();
-
-              if (!mounted) return;
-              if (success) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Google Drive authenticated')),
-                );
-              } else {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Failed to authenticate')),
-                );
-              }
-            },
-            child: const Text('Re-authenticate'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('Close'),
-          ),
-        ],
       ),
     );
   }
@@ -1328,10 +1466,7 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _refreshLocalBackups() async {
     try {
-      final appDir = await getApplicationSupportDirectory();
-      final folder = Directory(
-        p.join(appDir.parent.path, 'com.waddonsync', 'WaddonSync'),
-      );
+      final folder = AppPaths.dataDir;
       if (!await folder.exists()) {
         setState(() => lastZipPath = null);
         return;
@@ -1360,10 +1495,7 @@ class _HomePageState extends State<HomePage> {
   // exists it will be selected, otherwise the folder is simply opened.
   Future<void> _openLocalBackupFolder() async {
     try {
-      final appDir = await getApplicationSupportDirectory();
-      final folder = Directory(
-        p.join(appDir.parent.path, 'com.waddonsync', 'WaddonSync'),
-      );
+      final folder = AppPaths.dataDir;
       if (!await folder.exists()) await folder.create(recursive: true);
 
       if (lastZipPath != null && File(lastZipPath!).existsSync()) {
@@ -1376,9 +1508,7 @@ class _HomePageState extends State<HomePage> {
       }
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to open backup folder: $e')),
-      );
+      Toasts.notice('Failed to open backup folder: $e', kind: ToastKind.error);
     }
   }
 
@@ -1402,9 +1532,7 @@ class _HomePageState extends State<HomePage> {
       mode: LaunchMode.externalApplication,
     );
     if (!opened && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not open Google Drive.')),
-      );
+      Toasts.notice('Could not open Google Drive.', kind: ToastKind.error);
     }
   }
 
@@ -1644,7 +1772,6 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _downloadOnlineBackup(String fid, String name) async {
-    final messenger = ScaffoldMessenger.of(context);
     setState(() => isWorking = true);
     _setTask('Downloading backup from Google Drive...');
     try {
@@ -1654,12 +1781,9 @@ class _HomePageState extends State<HomePage> {
         setState(() => lastZipPath = file.path);
       }
       if (!mounted) return;
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(
-            file != null ? 'Downloaded to this PC' : 'Download failed',
-          ),
-        ),
+      Toasts.notice(
+        file != null ? 'Downloaded to this PC' : 'Download failed',
+        kind: ToastKind.error,
       );
     } finally {
       _clearTask();
@@ -1671,8 +1795,6 @@ class _HomePageState extends State<HomePage> {
   // Latest is selected by default. Allows downloading/applying a selected
   // backup and deleting individual backups via the bin icon.
   Future<void> _showManageBackups() async {
-    final messenger = ScaffoldMessenger.of(context);
-
     // Show loading dialog
     showDialog(
       context: context,
@@ -1691,10 +1813,7 @@ class _HomePageState extends State<HomePage> {
     // Gather local backups
     var localBackups = <Map<String, dynamic>>[];
     try {
-      final appDir = await getApplicationSupportDirectory();
-      final folder = Directory(
-        p.join(appDir.parent.path, 'com.waddonsync', 'WaddonSync'),
-      );
+      final folder = AppPaths.dataDir;
       if (await folder.exists()) {
         final files = folder.listSync().whereType<File>().where((f) {
           final ext = p.extension(f.path).toLowerCase();
@@ -1793,7 +1912,7 @@ class _HomePageState extends State<HomePage> {
     final allBackups = [...localBackups, ...onlineBackups];
 
     if (allBackups.isEmpty) {
-      messenger.showSnackBar(const SnackBar(content: Text('No backups found')));
+      Toasts.notice('No backups found');
       return;
     }
 
@@ -1856,10 +1975,9 @@ class _HomePageState extends State<HomePage> {
                               final file = File(path);
                               if (!await file.exists()) {
                                 if (!mounted) return;
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text('File not found'),
-                                  ),
+                                Toasts.notice(
+                                  'File not found',
+                                  kind: ToastKind.error,
                                 );
                                 return;
                               }
@@ -1891,17 +2009,12 @@ class _HomePageState extends State<HomePage> {
                                   }
                                 });
                                 if (!mounted) return;
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text('Backup deleted'),
-                                  ),
-                                );
+                                Toasts.notice('Backup deleted');
                               } catch (e) {
                                 if (!mounted) return;
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text('Failed to delete: $e'),
-                                  ),
+                                Toasts.notice(
+                                  'Failed to delete: $e',
+                                  kind: ToastKind.error,
                                 );
                               }
                             },
@@ -1983,14 +2096,11 @@ class _HomePageState extends State<HomePage> {
                                       });
                                     }
                                     if (!mounted) return;
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      SnackBar(
-                                        content: Text(
-                                          ok
-                                              ? 'Backup deleted'
-                                              : 'Failed to delete backup',
-                                        ),
-                                      ),
+                                    Toasts.notice(
+                                      ok
+                                          ? 'Backup deleted'
+                                          : 'Failed to delete backup',
+                                      kind: ToastKind.error,
                                     );
                                   },
                           ),
@@ -2016,11 +2126,7 @@ class _HomePageState extends State<HomePage> {
                         final file = File(path);
                         if (!await file.exists()) {
                           if (!mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text('Selected backup no longer exists'),
-                            ),
-                          );
+                          Toasts.notice('Selected backup no longer exists');
                           return;
                         }
 
@@ -2073,13 +2179,12 @@ class _HomePageState extends State<HomePage> {
 
                           if (err == null) {
                             if (!mounted) return;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('Apply completed')),
-                            );
+                            Toasts.notice('Apply completed');
                           } else {
                             if (!mounted) return;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(content: Text('Apply failed: $err')),
+                            Toasts.notice(
+                              'Apply failed: $err',
+                              kind: ToastKind.error,
                             );
                           }
                         }
@@ -2120,12 +2225,9 @@ class _HomePageState extends State<HomePage> {
                         Navigator.of(context).pop();
                         if (file == null) {
                           if (!mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text(
-                                'Failed to download selected backup',
-                              ),
-                            ),
+                          Toasts.notice(
+                            'Failed to download selected backup',
+                            kind: ToastKind.error,
                           );
                           return;
                         }
@@ -2179,22 +2281,17 @@ class _HomePageState extends State<HomePage> {
 
                           if (err == null) {
                             if (!mounted) return;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('Apply completed')),
-                            );
+                            Toasts.notice('Apply completed');
                           } else {
                             if (!mounted) return;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(content: Text('Apply failed: $err')),
+                            Toasts.notice(
+                              'Apply failed: $err',
+                              kind: ToastKind.error,
                             );
                           }
                         } else {
                           if (!mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text('Downloaded to: ${file.path}'),
-                            ),
-                          );
+                          Toasts.notice('Downloaded to: ${file.path}');
                         }
                       }
                     },
@@ -2206,707 +2303,144 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Future<void> _performOneClickUpdate() async {
-    if (_isCheckingForUpdates) return;
-
-    setState(() {
-      _isCheckingForUpdates = true;
-      _updateProgressLabel = 'Checking for updates...';
-      _updateProgressValue = null;
-    });
-    try {
-      final packageInfo = await PackageInfo.fromPlatform();
-      final result = await _updateService.checkForUpdates(
-        currentVersion: packageInfo.version,
-        currentBuild: packageInfo.buildNumber,
-        installedReleaseTag: _installedReleaseTag,
-      );
-
-      if (!mounted) return;
-
-      if (result.message != null) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(result.message!)));
-        return;
-      }
-
-      if (!result.hasUpdate) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('No update available.')));
-        return;
-      }
-
-      final release = result.release;
-      if (release == null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Update found, but release metadata is incomplete.'),
-          ),
-        );
-        return;
-      }
-
-      // Installed copies (setup wizard leaves unins000.exe next to the exe)
-      // update by running the new installer silently over the old install.
-      // Portable copies keep the zip + updater-script flow below.
-      final installerAsset = _updateService
-          .getPreferredWindowsInstallerExeAsset(release);
-      if (_isInstalledCopy() &&
-          installerAsset != null &&
-          installerAsset.downloadUrl.isNotEmpty) {
-        final proceed = await _confirmInstallerExeUpdate(result.latestVersion);
-        if (!proceed) return;
-        if (!mounted) return;
-
-        await _appendLog(
-          'In-app installer update started to ${result.latestVersion}: ${installerAsset.name}',
-        );
-        _setUpdateProgress('Preparing download...', progress: 0.05);
-
-        final stageDir = await Directory.systemTemp.createTemp(
-          'waddonsync_update_stage_',
-        );
-        final installerFile = File(p.join(stageDir.path, installerAsset.name));
-        await _downloadUpdateZip(
-          installerAsset.downloadUrl,
-          installerFile,
-          onProgress: (received, total) {
-            if (total != null && total > 0) {
-              final pct = received / total;
-              _setUpdateProgress(
-                'Downloading update... ${(pct * 100).toStringAsFixed(0)}%',
-                progress: (0.05 + pct * 0.90).clamp(0.05, 0.95),
-              );
-            } else {
-              _setUpdateProgress('Downloading update...', progress: null);
-            }
-          },
-        );
-
-        _setUpdateProgress('Installing update...', progress: 0.98);
-        await _appendLog('Launching installer: ${installerFile.path}');
-        // Inno Setup reuses the existing install folder (same AppId).
-        // Windows may show a UAC prompt; the installer relaunches the app.
-        await Process.start(installerFile.path, const [
-          '/SILENT',
-          '/SUPPRESSMSGBOXES',
-          '/NORESTART',
-          '/CLOSEAPPLICATIONS',
-        ], mode: ProcessStartMode.detached);
-
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Installing update now. App will restart automatically.',
-            ),
-          ),
-        );
-        await Future<void>.delayed(const Duration(milliseconds: 700));
-        exit(0);
-      }
-
-      final proceed = await _confirmUpdateWarning();
-      if (!proceed) return;
-      if (!mounted) return;
-
-      final asset = _updateService.getPreferredWindowsZipAsset(release);
-      if (asset == null || asset.downloadUrl.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'No installer executable or zip update asset found in the latest release.',
-            ),
-          ),
-        );
-        return;
-      }
-
-      await _appendLog('One-click update started to ${result.latestVersion}');
-      _setUpdateProgress('Preparing download...', progress: 0.05);
-
-      final state = await _readUpdateState();
-      state['pendingTag'] = result.latestVersion;
-      state['pendingFromVersion'] = result.currentVersion;
-      state['pendingName'] = release.name;
-      state['pendingNotes'] = release.body;
-      await _writeUpdateState(state);
-
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Downloading update ${result.latestVersion}...'),
-          duration: const Duration(minutes: 2),
-        ),
-      );
-
-      final stageDir = await Directory.systemTemp.createTemp(
-        'waddonsync_update_stage_',
-      );
-      final downloadedZip = File(p.join(stageDir.path, asset.name));
-
-      await _downloadUpdateZip(
-        asset.downloadUrl,
-        downloadedZip,
-        onProgress: (received, total) {
-          if (total != null && total > 0) {
-            final pct = received / total;
-            final mapped = 0.10 + (pct * 0.60);
-            _setUpdateProgress(
-              'Downloading update... ${(pct * 100).toStringAsFixed(0)}%',
-              progress: mapped.clamp(0.10, 0.70),
-            );
-          } else {
-            _setUpdateProgress('Downloading update...', progress: null);
-          }
-        },
-      );
-
-      _setUpdateProgress('Extracting update files...', progress: 0.72);
-      await _extractZipToDirectory(
-        downloadedZip,
-        stageDir,
-        onProgress: (processed, total) {
-          if (total <= 0) return;
-          final pct = processed / total;
-          final mapped = 0.72 + (pct * 0.20);
-          _setUpdateProgress(
-            'Extracting update files... ${(pct * 100).toStringAsFixed(0)}%',
-            progress: mapped.clamp(0.72, 0.92),
-          );
-        },
-      );
-
-      final appExePath = Platform.resolvedExecutable;
-      final appDir = Directory(p.dirname(appExePath));
-      final payloadDir = await _resolveUpdatePayloadDirectory(
-        stageDir: stageDir,
-        appExePath: appExePath,
-      );
-      if (payloadDir == null) {
-        throw Exception('Update payload is missing ${p.basename(appExePath)}');
-      }
-
-      _setUpdateProgress('Preparing installer...', progress: 0.94);
-      final scriptPath = await _createUpdaterScript(
-        sourceDir: payloadDir.path,
-        targetDir: appDir.path,
-        appExePath: appExePath,
-        pendingTag: result.latestVersion,
-      );
-
-      await _appendLog('Launching updater script: $scriptPath');
-      _setUpdateProgress('Installing update...', progress: 0.98);
-      await Process.start('powershell.exe', [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        scriptPath,
-      ], mode: ProcessStartMode.detached);
-
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Installing update now. App will restart automatically.',
-          ),
-        ),
-      );
-
-      // Give the snackbar a brief moment to paint before exiting.
-      await Future<void>.delayed(const Duration(milliseconds: 700));
-      exit(0);
-    } catch (e) {
-      await _appendLog('One-click update failed: $e');
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Update failed: $e')));
-    } finally {
-      if (mounted) {
-        setState(() {
-          _isCheckingForUpdates = false;
-          _updateProgressLabel = '';
-          _updateProgressValue = null;
-        });
-      }
-    }
-  }
-
-  void _setUpdateProgress(String label, {double? progress}) {
-    if (!mounted) return;
-    setState(() {
-      _updateProgressLabel = label;
-      _updateProgressValue = progress;
-    });
-  }
-
-  Future<bool> _confirmUpdateWarning() async {
-    final appExePath = Platform.resolvedExecutable.toLowerCase();
-    final likelyProtected =
-        appExePath.contains('\\program files\\') ||
-        appExePath.contains('\\windows\\');
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('One-click update warning'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'One-click update only works in unprotected directories.',
-            ),
-            const SizedBox(height: 8),
-            const Text(
-              'If the app is in Program Files or another protected path, the update may fail due to permissions.',
-            ),
-            if (likelyProtected) ...[
-              const SizedBox(height: 12),
-              const Text(
-                'Detected: this installation looks like a protected directory.',
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
-            ],
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Continue'),
-          ),
-        ],
-      ),
-    );
-
-    return confirmed == true;
-  }
-
-  bool _isInstalledCopy() {
-    final appDir = p.dirname(Platform.resolvedExecutable);
-    return File(p.join(appDir, 'unins000.exe')).existsSync();
-  }
-
-  Future<bool> _confirmInstallerExeUpdate(String version) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Update to $version'),
-        content: const Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'WaddonSync will download the update, close, install it and reopen.',
-            ),
-            SizedBox(height: 10),
-            Text(
-              'Windows may ask for permission to make changes. Your backups and settings are kept.',
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Update now'),
-          ),
-        ],
-      ),
-    );
-
-    return confirmed == true;
-  }
-
-  Future<void> _downloadUpdateZip(
-    String url,
-    File destination, {
-    void Function(int received, int? total)? onProgress,
-  }) async {
-    final client = http.Client();
-    try {
-      final request = http.Request('GET', Uri.parse(url));
-      final response = await client
-          .send(request)
-          .timeout(const Duration(minutes: 3));
-      if (response.statusCode != 200) {
-        throw Exception('Download failed with HTTP ${response.statusCode}');
-      }
-
-      final sink = destination.openWrite();
-      var received = 0;
-      final total = response.contentLength;
-      await for (final chunk in response.stream) {
-        received += chunk.length;
-        sink.add(chunk);
-        onProgress?.call(received, total);
-      }
-      await sink.flush();
-      await sink.close();
-
-      if (!await destination.exists()) {
-        throw Exception('Downloaded file is missing');
-      }
-    } finally {
-      client.close();
-    }
-  }
-
-  Future<void> _extractZipToDirectory(
-    File zipFile,
-    Directory outputDir, {
-    void Function(int processed, int total)? onProgress,
-  }) async {
-    final bytes = await zipFile.readAsBytes();
-    final archive = ZipDecoder().decodeBytes(bytes);
-    final total = archive.length;
-    var processed = 0;
-
-    for (final file in archive) {
-      final outPath = p.join(outputDir.path, file.name);
-      if (file.isFile) {
-        final outFile = File(outPath);
-        await outFile.parent.create(recursive: true);
-        final content = file.content;
-        if (content is List<int>) {
-          await outFile.writeAsBytes(content, flush: true);
-        }
-      } else {
-        await Directory(outPath).create(recursive: true);
-      }
-      processed++;
-      onProgress?.call(processed, total);
-    }
-  }
-
-  Future<Directory?> _resolveUpdatePayloadDirectory({
-    required Directory stageDir,
-    required String appExePath,
-  }) async {
-    final exeName = p.basename(appExePath).toLowerCase();
-
-    final rootExe = File(p.join(stageDir.path, exeName));
-    if (await rootExe.exists()) return stageDir;
-
-    final immediateCandidates = <Directory>[];
-    await for (final entity in stageDir.list(
-      recursive: false,
-      followLinks: false,
-    )) {
-      if (entity is! Directory) continue;
-      final candidateExe = File(p.join(entity.path, exeName));
-      if (await candidateExe.exists()) {
-        immediateCandidates.add(entity);
-      }
-    }
-    if (immediateCandidates.isNotEmpty) return immediateCandidates.first;
-
-    await for (final entity in stageDir.list(
-      recursive: true,
-      followLinks: false,
-    )) {
-      if (entity is! File) continue;
-      if (p.basename(entity.path).toLowerCase() != exeName) continue;
-      return entity.parent;
-    }
-
-    return null;
-  }
-
-  Future<String> _createUpdaterScript({
-    required String sourceDir,
-    required String targetDir,
-    required String appExePath,
-    required String pendingTag,
-  }) async {
-    final scriptFile = File(
-      p.join(Directory.systemTemp.path, 'waddonsync_updater.ps1'),
-    );
-    final processName = p.basenameWithoutExtension(appExePath);
-    final escapedSource = sourceDir.replaceAll("'", "''");
-    final escapedTarget = targetDir.replaceAll("'", "''");
-    final escapedExe = appExePath.replaceAll("'", "''");
-    final escapedProcessName = processName.replaceAll("'", "''");
-    final escapedPendingTag = pendingTag.replaceAll("'", "''");
-
-    final script =
-        '''
-
-Start-Sleep -Seconds 2
-
-
-for (
-  \$i = 0;
-  \$i -lt 60;
-  \$i++
-) {
-  \$p = Get-Process -Name '$escapedProcessName' -ErrorAction SilentlyContinue
-  if (-not \$p) { break }
-  Start-Sleep -Milliseconds 500
-}
-
-try {
-  \$statusPath = '$escapedTarget\\waddonsync_update_status.json'
-  \$copied = \$false
-  for (\$c = 0; \$c -lt 30; \$c++) {
-    try {
-      Copy-Item -Path '$escapedSource\\*' -Destination '$escapedTarget' -Recurse -Force
-      \$copied = \$true
-      break
-    } catch {
-      Start-Sleep -Milliseconds 700
-    }
-  }
-
-  if (-not \$copied) {
-    @{ tag = '$escapedPendingTag'; copied = \$false; launched = \$false; error = 'Failed to copy update files to target directory.'; at = (Get-Date).ToString('o') } | ConvertTo-Json -Compress | Set-Content -Path \$statusPath -Encoding UTF8
-    throw 'Failed to copy update files to target directory.'
-  }
-
-  \$started = \$false
-  for (\$r = 0; \$r -lt 15; \$r++) {
-    try {
-      Start-Process -FilePath '$escapedExe' -WorkingDirectory '$escapedTarget'
-      \$started = \$true
-      break
-    } catch {
-      Start-Sleep -Milliseconds 700
-    }
-  }
-
-  if (-not \$started) {
-    try {
-      Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', 'start "" """$escapedExe"""' -WorkingDirectory '$escapedTarget'
-      \$started = \$true
-    } catch {
-      # fallback failed
-    }
-  }
-
-  if (\$started) {
-    @{ tag = '$escapedPendingTag'; copied = \$true; launched = \$true; error = ''; at = (Get-Date).ToString('o') } | ConvertTo-Json -Compress | Set-Content -Path \$statusPath -Encoding UTF8
-  }
-
-  if (-not \$started) {
-    @{ tag = '$escapedPendingTag'; copied = \$true; launched = \$false; error = 'Failed to relaunch app after update.'; at = (Get-Date).ToString('o') } | ConvertTo-Json -Compress | Set-Content -Path \$statusPath -Encoding UTF8
-    Add-Content -Path '$escapedTarget\\waddonsync_updater_error.log' -Value 'Failed to relaunch app after update.'
-  }
-} catch {
-  Write-Error \$_
-  try {
-    @{ tag = '$escapedPendingTag'; copied = \$false; launched = \$false; error = \$_.Exception.Message; at = (Get-Date).ToString('o') } | ConvertTo-Json -Compress | Set-Content -Path '$escapedTarget\\waddonsync_update_status.json' -Encoding UTF8
-  } catch {
-    # ignore status write failures
-  }
-  Add-Content -Path '$escapedTarget\\waddonsync_updater_error.log' -Value \$_
-}
-''';
-
-    await scriptFile.writeAsString(script, flush: true);
-    return scriptFile.path;
-  }
-
   Future<void> _applyLatestLocal() async {
-    final messenger = ScaffoldMessenger.of(context);
-
-    // Show loading dialog while checking backups
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => const AlertDialog(
-        content: Row(
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(width: 20),
-            Text('Finding latest backup...'),
-          ],
-        ),
-      ),
+    if (isWorking) return;
+    setState(() => isWorking = true);
+    _setTask('Finding your latest backup...');
+    final candidates = <Map<String, dynamic>>[];
+    try {
+      final folder = AppPaths.dataDir;
+      if (await folder.exists()) {
+        for (final f in folder.listSync().whereType<File>()) {
+          final ext = p.extension(f.path).toLowerCase();
+          if (ext != '.zip' && ext != '.7z') continue;
+          candidates.add({
+            'type': 'local',
+            'path': f.path,
+            'name': p.basename(f.path),
+            'modified': f.statSync().modified,
+          });
+        }
+      }
+      _driveService ??= GoogleDriveService(_appendLog);
+      if (await _driveService!.initialize()) {
+        for (final b in await _driveService!.listBackups()) {
+          final when = DateTime.tryParse(
+            '${b['modifiedTime'] ?? b['createdTime'] ?? ''}',
+          );
+          if (when == null) continue;
+          candidates.add({
+            'type': 'online',
+            'fileId': b['fileId'],
+            'name': b['name'],
+            'modified': when,
+          });
+        }
+      }
+    } catch (e) {
+      await _appendLog('Failed to list backups: $e');
+    } finally {
+      _clearTask();
+      if (mounted) setState(() => isWorking = false);
+    }
+    if (!mounted) return;
+    if (candidates.isEmpty) {
+      Toasts.notice(
+        'No backup found on this PC or on Google Drive.',
+        kind: ToastKind.warning,
+      );
+      return;
+    }
+    candidates.sort(
+      (a, b) =>
+          (b['modified'] as DateTime).compareTo(a['modified'] as DateTime),
+    );
+    final latest = candidates.first;
+    final isLocal = latest['type'] == 'local';
+    final name = latest['name'] as String;
+    final when = _backupDate(
+      name,
+      (latest['modified'] as DateTime).toIso8601String(),
     );
 
-    setState(() => isWorking = true);
+    final go = await _showApplyOptionsDialog(
+      title: 'Restore the latest backup',
+      message:
+          '${when != null ? _friendlyDate(when) : name}\n'
+          'From ${isLocal ? 'this PC' : 'Google Drive'}',
+    );
+    if (go != true || !mounted) return;
+    await _restoreBlocking(
+      name: name,
+      localPath: isLocal ? latest['path'] as String : null,
+      fileId: isLocal ? null : latest['fileId'] as String,
+    );
+  }
 
-    try {
-      // Get local backups
-      var localBackups = <Map<String, dynamic>>[];
-      try {
-        final appDir = await getApplicationSupportDirectory();
-        final folder = Directory(
-          p.join(appDir.parent.path, 'com.waddonsync', 'WaddonSync'),
-        );
-        if (await folder.exists()) {
-          final files = folder.listSync().whereType<File>().where((f) {
-            final ext = p.extension(f.path).toLowerCase();
-            return ext == '.zip' || ext == '.7z';
-          }).toList();
-          files.sort(
-            (a, b) => b.statSync().modified.compareTo(a.statSync().modified),
-          );
-          for (final f in files) {
-            localBackups.add({
-              'type': 'local',
-              'path': f.path,
-              'name': p.basename(f.path),
-              'modified': f.statSync().modified,
-            });
+  /// Download (when from Drive) and restore, behind the blocking dialog.
+  Future<void> _restoreBlocking({
+    required String name,
+    String? localPath,
+    String? fileId,
+  }) async {
+    final fromDrive = localPath == null;
+    await runBlockingTask<void>(
+      context,
+      title: 'Restoring',
+      steps: [
+        if (fromDrive) 'Download from Google Drive',
+        'Restore the files into WoW',
+      ],
+      body: (task) async {
+        File? file;
+        var step = 0;
+        if (fromDrive) {
+          task.step(step++, detail: name);
+          final out = await _getLocalFile(name);
+          file = await downloadFromDrive(fileId!, out.path);
+          if (file == null || !await file.exists()) {
+            throw TaskFailure(
+              'The backup could not be downloaded from Google Drive. '
+              'Check your connection, then press Retry.',
+            );
+          }
+          if (mounted) setState(() => lastZipPath = file!.path);
+        } else {
+          file = File(localPath);
+          if (!await file.exists()) {
+            throw TaskFailure('The backup file is no longer on this PC.');
           }
         }
-      } catch (e) {
-        await _appendLog('Failed to list local backups: $e');
-      }
-
-      // Get online backups
-      var onlineBackups = <Map<String, dynamic>>[];
-      _driveService ??= GoogleDriveService(_appendLog);
-      final initialized = await _driveService!.initialize();
-      if (initialized) {
-        try {
-          final backupsList = await _driveService!.listBackups();
-          for (final b in backupsList) {
-            final createdStr = b['createdTime'] as String?;
-            if (createdStr != null) {
-              onlineBackups.add({
-                'type': 'online',
-                'fileId': b['fileId'],
-                'name': b['name'],
-                'modified': DateTime.parse(createdStr),
-              });
-            }
-          }
-        } catch (e) {
-          await _appendLog('Failed to list online backups: $e');
-        }
-      }
-
-      // Close loading dialog
-      if (!mounted) return;
-      Navigator.of(context).pop();
-
-      // Find the most recent backup
-      final allBackups = [...localBackups, ...onlineBackups];
-      if (allBackups.isEmpty) {
-        messenger.showSnackBar(
-          const SnackBar(content: Text('No backups found')),
+        task.step(step, detail: 'Extracting and copying files...');
+        final err = await _applyBackupFile(
+          file,
+          applySavedVarsFilter: applySavedVars,
+          applyConfigFilter: applyConfig,
+          applyBindingsFilter: applyBindings,
+          applyInterfaceFilter: applyInterface,
+          applyInterfaceAddonsOnlyFilter: applyInterfaceAddonsOnly,
+          cleanMode: cleanApply,
+          flavorFolders: _applyFlavorFolders ?? selectedFlavorFolders,
         );
-        setState(() => isWorking = false);
-        return;
-      }
-
-      allBackups.sort((a, b) {
-        final aDate = a['modified'] as DateTime;
-        final bDate = b['modified'] as DateTime;
-        return bDate.compareTo(aDate);
-      });
-
-      final latest = allBackups.first;
-      final isLocal = latest['type'] == 'local';
-      final name = latest['name'] as String;
-
-      // Ask user to confirm with config toggle
-      if (!mounted) return;
-      final result = await _showApplyOptionsDialog(
-        title: 'Apply latest backup',
-        message:
-            'Latest backup: $name\nSource: ${isLocal ? 'Local' : 'Google Drive'}',
-      );
-
-      if (result != true) {
-        setState(() => isWorking = false);
-        return;
-      }
-
-      File? fileToApply;
-
-      if (isLocal) {
-        // Use local file directly
-        final path = latest['path'] as String;
-        fileToApply = File(path);
-        if (!await fileToApply.exists()) {
-          messenger.showSnackBar(
-            const SnackBar(content: Text('Local backup file not found')),
-          );
-          setState(() => isWorking = false);
-          return;
-        }
-        messenger.showSnackBar(
-          const SnackBar(
-            content: Text('Applying backup...'),
-            duration: Duration(seconds: 60),
-          ),
+        if (err != null)
+          throw TaskFailure('The restore did not finish.', details: err);
+        final restored = detectedFlavors
+            .where(
+              (f) => (_applyFlavorFolders ?? selectedFlavorFolders).contains(
+                f.folder,
+              ),
+            )
+            .map((f) => f.label)
+            .join(', ');
+        task.succeed(
+          'Backup restored.',
+          lines: [
+            if (restored.isNotEmpty) restored,
+            'Restart WoW (or /reload) if it is running.',
+          ],
         );
-      } else {
-        // Download from Google Drive
-        messenger.showSnackBar(
-          const SnackBar(
-            content: Text('Downloading backup... (1/2)'),
-            duration: Duration(seconds: 60),
-          ),
-        );
-
-        final fileId = latest['fileId'] as String;
-        final outFile = await _getLocalFile(name);
-        fileToApply = await downloadFromDrive(fileId, outFile.path);
-
-        if (fileToApply == null) {
-          messenger.hideCurrentSnackBar();
-          messenger.showSnackBar(
-            const SnackBar(content: Text('Failed to download backup')),
-          );
-          setState(() => isWorking = false);
-          return;
-        }
-
-        setState(() => lastZipPath = fileToApply!.path);
-
-        messenger.hideCurrentSnackBar();
-        messenger.showSnackBar(
-          const SnackBar(
-            content: Text('Applying backup... (2/2)'),
-            duration: Duration(seconds: 60),
-          ),
-        );
-      }
-
-      // Apply the backup
-      final err = await _applyBackupFile(
-        fileToApply,
-        applySavedVarsFilter: applySavedVars,
-        applyConfigFilter: applyConfig,
-        applyBindingsFilter: applyBindings,
-        applyInterfaceFilter: applyInterface,
-        applyInterfaceAddonsOnlyFilter: applyInterfaceAddonsOnly,
-        cleanMode: cleanApply,
-        flavorFolders: _applyFlavorFolders ?? selectedFlavorFolders,
-      );
-      messenger.hideCurrentSnackBar();
-      if (!mounted) return;
-      if (err == null) {
-        messenger.showSnackBar(
-          const SnackBar(content: Text('Apply completed')),
-        );
-      } else {
-        messenger.showSnackBar(SnackBar(content: Text('Apply failed: $err')));
-      }
-    } catch (e, st) {
-      await _appendLog('Apply error: $e\n$st');
-      messenger.hideCurrentSnackBar();
-      if (!mounted) return;
-      messenger.showSnackBar(SnackBar(content: Text('Apply error: $e')));
-    } finally {
-      setState(() => isWorking = false);
-    }
+      },
+    );
   }
 
   // Restore options dialog shared by every apply flow. Persists the choices
@@ -3312,407 +2846,329 @@ try {
 
   @override
   Widget build(BuildContext context) {
+    final c = Palette.of(context);
+    final canBackUp = hasWowFolder && selectedFlavors.isNotEmpty && !isWorking;
+    final updateDot = _updater.available != null;
+
+    Widget check(
+      String label,
+      bool value,
+      ValueChanged<bool> onChanged, {
+      String? info,
+      bool enabled = true,
+      double indent = 0,
+    }) {
+      return Padding(
+        padding: EdgeInsets.only(left: indent),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(6),
+          onTap: enabled ? () => onChanged(!value) : null,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Row(
+              children: [
+                Checkbox(
+                  value: value,
+                  onChanged: enabled ? (v) => onChanged(v ?? false) : null,
+                ),
+                Flexible(
+                  child: Text(
+                    label,
+                    style: TextStyle(color: enabled ? c.text : c.textDisabled),
+                  ),
+                ),
+                if (info != null) ...[const SizedBox(width: 6), InfoTip(info)],
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    void setOption(VoidCallback f) {
+      setState(f);
+      _saveSettings();
+    }
+
+    final versions = Section(
+      title: 'Game versions',
+      info:
+          'WaddonSync looks for World of Warcraft on every drive. Versions can '
+          'sit on different drives (Retail on D:, Classic on C:). If one is '
+          'missing, add its "World of Warcraft" folder.',
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextButton(
+            onPressed: isWorking ? null : () => _attemptAutoDetect(force: true),
+            child: const Text('Find on all drives'),
+          ),
+          const SizedBox(width: 4),
+          OutlinedButton.icon(
+            onPressed: isWorking ? null : pickWowRootFolder,
+            icon: const Icon(Icons.create_new_folder_outlined, size: 18),
+            label: const Text('Add a WoW folder'),
+          ),
+        ],
+      ),
+      child: !hasWowFolder || detectedFlavors.isEmpty
+          ? Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Text(
+                hasWowFolder
+                    ? 'No game version found in these folders. Add the '
+                          '"World of Warcraft" folder that holds _retail_, _classic_...'
+                    : 'No World of Warcraft folder yet. Press "Find on all drives" '
+                          'or add it by hand.',
+                style: TextStyle(color: c.textSecondary),
+              ),
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (final flavor in detectedFlavors)
+                  InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: () => setOption(() {
+                      final next = {...selectedFlavorFolders};
+                      if (!next.remove(flavor.folder)) next.add(flavor.folder);
+                      _selectedFlavorFolders = next;
+                    }),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Row(
+                        children: [
+                          Checkbox(
+                            value: selectedFlavorFolders.contains(
+                              flavor.folder,
+                            ),
+                            onChanged: (v) => setOption(() {
+                              final next = {...selectedFlavorFolders};
+                              if (v ?? false) {
+                                next.add(flavor.folder);
+                              } else {
+                                next.remove(flavor.folder);
+                              }
+                              _selectedFlavorFolders = next;
+                            }),
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  flavor.label,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    color: c.text,
+                                  ),
+                                ),
+                                Text(
+                                  flavor.path,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: c.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (flavor.duplicates.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 4),
+                              child: InfoTip(
+                                'Also found in ${flavor.duplicates.join(', ')}. '
+                                'WaddonSync uses the copy above (the one you play: '
+                                'it has a WTF folder).',
+                              ),
+                            ),
+                          IconButton(
+                            tooltip: 'Open the ${flavor.label} folder',
+                            icon: const Icon(Icons.folder_open, size: 20),
+                            onPressed: () => Process.run('explorer', [
+                              p.normalize(flavor.path),
+                            ]),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                const Divider(height: 20),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      'WoW folders:',
+                      style: TextStyle(fontSize: 12, color: c.textSecondary),
+                    ),
+                    for (final root in wowRoots)
+                      InputChip(
+                        label: Text(root, style: const TextStyle(fontSize: 12)),
+                        backgroundColor: c.control,
+                        side: BorderSide(color: c.controlBorder),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        onPressed: () =>
+                            Process.run('explorer', [p.normalize(root)]),
+                        deleteIcon: const Icon(Icons.close, size: 14),
+                        deleteButtonTooltipMessage: 'Remove this folder',
+                        onDeleted: isWorking
+                            ? null
+                            : () => setOption(() => _removeWowRoot(root)),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+    );
+
+    final options = Section(
+      title: 'What to back up',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          check(
+            'SavedVariables (addon settings)',
+            includeSavedVars,
+            (v) => setOption(() => includeSavedVars = v),
+            info:
+                'Recommended: every addon\'s settings and data, per account and character.',
+          ),
+          check(
+            'Config.wtf (game settings)',
+            includeConfig,
+            (v) => setOption(() => includeConfig = v),
+            info: 'Graphics, sound and interface options of the game itself.',
+          ),
+          check(
+            'Keybindings',
+            includeBindings,
+            (v) => setOption(() => includeBindings = v),
+            info:
+                'bindings-cache.wtf. Blizzard already syncs bindings to its '
+                'servers unless synchronizeBindings is off.',
+          ),
+          check(
+            'Interface (addons themselves)',
+            includeInterface,
+            (v) => setOption(() => includeInterface = v),
+          ),
+          check(
+            'AddOns folder only',
+            interfaceAddonsOnly,
+            (v) => setOption(() => interfaceAddonsOnly = v),
+            info: 'Skip other Interface folders (for example Icons).',
+            enabled: includeInterface,
+            indent: 28,
+          ),
+          check(
+            'Leave out Cache and WDB folders',
+            excludeCaches,
+            (v) => setOption(() => excludeCaches = v),
+            info: 'The game rebuilds them by itself.',
+          ),
+        ],
+      ),
+    );
+
+    final actions = Section(
+      title: 'Back up and restore',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.icon(
+                onPressed: canBackUp ? handleUploadAndRegister : null,
+                icon: const Icon(Icons.cloud_upload_outlined, size: 18),
+                label: const Text('Back up to Google Drive'),
+              ),
+              OutlinedButton.icon(
+                onPressed: canBackUp ? handleCreateZip : null,
+                icon: const Icon(Icons.save_outlined, size: 18),
+                label: const Text('Back up on this PC'),
+              ),
+              OutlinedButton.icon(
+                onPressed: !isWorking && hasWowFolder
+                    ? _applyLatestLocal
+                    : null,
+                icon: const Icon(Icons.settings_backup_restore, size: 18),
+                label: const Text('Restore the latest backup'),
+              ),
+              OutlinedButton.icon(
+                onPressed: !isWorking ? _showManageBackups : null,
+                icon: const Icon(Icons.inventory_2_outlined, size: 18),
+                label: const Text('Manage backups'),
+              ),
+            ],
+          ),
+          if (_taskLabel.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Text(_taskLabel, style: TextStyle(color: c.textSecondary)),
+            const SizedBox(height: 8),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(5),
+              child: LinearProgressIndicator(
+                value: _taskProgress,
+                minHeight: 8,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+
     return Scaffold(
       appBar: AppBar(
+        titleSpacing: 20,
         title: Row(
           children: [
             Image.asset('assets/icon.png', width: 28, height: 28),
-            const SizedBox(width: 8),
+            const SizedBox(width: 10),
             const Text('WaddonSync'),
           ],
         ),
         actions: [
           IconButton(
-            tooltip: widget.themeMode == ThemeMode.dark
-                ? 'Switch to light mode'
-                : 'Switch to dark mode',
-            icon: Icon(
-              widget.themeMode == ThemeMode.dark
-                  ? Icons.light_mode
-                  : Icons.dark_mode,
+            tooltip: 'Open my Google Drive saves',
+            icon: const Icon(Icons.cloud_outlined),
+            onPressed: _openDriveFolder,
+          ),
+          IconButton(
+            tooltip: updateDot ? 'Settings · update available' : 'Settings',
+            icon: Badge(
+              isLabelVisible: updateDot,
+              backgroundColor: c.accent,
+              smallSize: 8,
+              child: const Icon(Icons.settings_outlined),
             ),
-            onPressed: widget.onToggleTheme,
+            onPressed: _showSettings,
           ),
-          IconButton(
-            tooltip: 'Google Drive Settings',
-            icon: const Icon(Icons.cloud),
-            onPressed: _showGoogleDriveSettings,
-          ),
-          IconButton(
-            tooltip: 'Live log',
-            icon: const Icon(Icons.bug_report),
-            onPressed: () {
-              showModalBottomSheet<void>(
-                context: context,
-                isScrollControlled: true,
-                builder: (ctx) => SizedBox(
-                  height: MediaQuery.of(ctx).size.height * 0.6,
-                  child: Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.all(8.0),
-                        child: Row(
-                          children: [
-                            const Text(
-                              'Live log',
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                            const Spacer(),
-                            TextButton(
-                              onPressed: () async {
-                                final allLogs = _liveLogs.join();
-                                await Clipboard.setData(
-                                  ClipboardData(text: allLogs),
-                                );
-                                if (!ctx.mounted) return;
-                                ScaffoldMessenger.of(ctx).showSnackBar(
-                                  const SnackBar(
-                                    content: Text('Logs copied to clipboard'),
-                                  ),
-                                );
-                              },
-                              child: const Text('Copy all'),
-                            ),
-                            TextButton(
-                              onPressed: () async {
-                                await _clearLogs();
-                                setState(() => _liveLogs.clear());
-                              },
-                              child: const Text('Clear'),
-                            ),
-                            TextButton(
-                              onPressed: () => Navigator.of(ctx).pop(),
-                              child: const Text('Close'),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const Divider(height: 4),
-                      Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 8.0),
-                          child: StreamBuilder<String>(
-                            stream: _logController?.stream,
-                            initialData: null,
-                            builder: (context, snapshot) {
-                              return ListView.builder(
-                                controller: _logScrollController,
-                                itemCount: _liveLogs.length,
-                                itemBuilder: (ctx2, idx) => Text(
-                                  _liveLogs[idx],
-                                  style: const TextStyle(fontSize: 12),
-                                ),
-                              );
-                            },
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            },
-          ),
+          const SizedBox(width: 12),
         ],
       ),
-
-      body: Stack(
-        children: [
-          SafeArea(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(20.0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (_appVersionHint.isNotEmpty)
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: Text(
-                        _appVersionHint,
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                  if (_appVersionHint.isNotEmpty) const SizedBox(height: 8),
-                  const Text(
-                    'World of Warcraft folder (Windows)',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          wowRootPath ?? 'World of Warcraft root not selected',
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      ElevatedButton(
-                        onPressed: pickWowRootFolder,
-                        child: const Text('Select WoW root'),
-                      ),
-                      const SizedBox(width: 8),
-                      ElevatedButton(
-                        onPressed: (wowRootPath != null)
-                            ? () async {
-                                await Process.run('explorer', [
-                                  p.normalize(wowRootPath!),
-                                ]);
-                              }
-                            : null,
-                        child: const Text('Open WoW folder'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  if (wowRootPath != null) ...[
-                    Row(
-                      children: [
-                        const Text(
-                          'Game versions',
-                          style: TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                        IconButton(
-                          tooltip: 'Rescan game versions',
-                          icon: const Icon(Icons.refresh, size: 18),
-                          onPressed: () => setState(_rescanFlavors),
-                        ),
-                      ],
-                    ),
-                    if (detectedFlavors.isEmpty)
-                      const Text(
-                        'No WoW installations found in this folder. Select the "World of Warcraft" folder that contains _retail_, _classic_, etc.',
-                      ),
-                    for (final flavor in detectedFlavors)
-                      CheckboxListTile(
-                        title: Text(flavor.label),
-                        subtitle: Text(flavor.path),
-                        value: selectedFlavorFolders.contains(flavor.folder),
-                        onChanged: (v) {
-                          setState(() {
-                            final next = {...selectedFlavorFolders};
-                            if (v ?? false) {
-                              next.add(flavor.folder);
-                            } else {
-                              next.remove(flavor.folder);
-                            }
-                            _selectedFlavorFolders = next;
-                          });
-                          _saveSettings(showSnack: false);
-                        },
-                        secondary: IconButton(
-                          tooltip: 'Open ${flavor.label} folder',
-                          icon: const Icon(Icons.folder_open),
-                          onPressed: () async {
-                            await Process.run('explorer', [
-                              p.normalize(flavor.path),
-                            ]);
-                          },
-                        ),
-                      ),
-                  ],
-
-                  const SizedBox(height: 20),
-
-                  const Text(
-                    'Backup options',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                  ),
-                  CheckboxListTile(
-                    title: const Text('SavedVariables (recommended)'),
-                    value: includeSavedVars,
-                    onChanged: (v) => setState(() {
-                      includeSavedVars = v ?? true;
-                      _saveSettings(showSnack: false);
-                    }),
-                  ),
-                  CheckboxListTile(
-                    title: const Text('Config.wtf (engine settings)'),
-                    value: includeConfig,
-                    onChanged: (v) => setState(() {
-                      includeConfig = v ?? false;
-                      _saveSettings(showSnack: false);
-                    }),
-                  ),
-                  CheckboxListTile(
-                    title: const Text('Keybindings (bindings-cache.wtf)'),
-                    subtitle: const Text(
-                      'Blizzard syncs bindings to its servers by default; only '
-                      'useful if synchronizeBindings is off',
-                    ),
-                    value: includeBindings,
-                    onChanged: (v) => setState(() {
-                      includeBindings = v ?? false;
-                      _saveSettings(showSnack: false);
-                    }),
-                  ),
-                  CheckboxListTile(
-                    title: const Text('Interface (addons)'),
-                    value: includeInterface,
-                    onChanged: (v) => setState(() {
-                      includeInterface = v ?? false;
-                      _saveSettings(showSnack: false);
-                    }),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.only(left: 24.0),
-                    child: CheckboxListTile(
-                      title: const Text('AddOns only'),
-                      subtitle: const Text(
-                        'Skip other Interface folders (e.g. Icons)',
-                      ),
-                      value: interfaceAddonsOnly,
-                      onChanged: includeInterface
-                          ? (v) => setState(() {
-                              interfaceAddonsOnly = v ?? false;
-                              _saveSettings(showSnack: false);
-                            })
-                          : null,
-                    ),
-                  ),
-                  CheckboxListTile(
-                    title: const Text('Exclude Cache/WDB folders'),
-                    value: excludeCaches,
-                    onChanged: (v) => setState(() {
-                      excludeCaches = v ?? true;
-                      _saveSettings(showSnack: false);
-                    }),
-                  ),
-
-                  Row(
-                    children: [
-                      // Local backup actions
-                      ElevatedButton(
-                        onPressed: (selectedFlavors.isNotEmpty && !isWorking)
-                            ? handleCreateZip
-                            : null,
-                        child: isWorking
-                            ? const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : const Text('Create New Backup'),
-                      ),
-                      const SizedBox(width: 4),
-                      // Zip and Upload icon button
-                      IconButton(
-                        icon: const Icon(Icons.upload),
-                        tooltip: 'Zip and Upload to Google Drive',
-                        onPressed: (selectedFlavors.isNotEmpty && !isWorking)
-                            ? handleUploadAndRegister
-                            : null,
-                      ),
-                      const SizedBox(width: 8),
-                      ElevatedButton(
-                        onPressed: (!isWorking) ? _applyLatestLocal : null,
-                        child: const Text('Apply Latest Backup'),
-                      ),
-
-                      const Spacer(),
-
-                      // Utility actions with icons
-                      IconButton(
-                        icon: const Icon(Icons.folder_open),
-                        tooltip: 'Show Folder',
-                        onPressed: (!isWorking) ? _openLocalBackupFolder : null,
-                      ),
-                      const SizedBox(width: 4),
-                      IconButton(
-                        icon: const Icon(Icons.cloud_outlined),
-                        tooltip: 'Open Google Drive folder',
-                        onPressed: _openDriveFolder,
-                      ),
-                      const SizedBox(width: 4),
-                      IconButton(
-                        icon: const Icon(Icons.refresh),
-                        tooltip: 'Refresh',
-                        onPressed: _refreshLocalBackups,
-                      ),
-                      const SizedBox(width: 4),
-                      IconButton(
-                        icon: const Icon(Icons.storage),
-                        tooltip: 'Manage Backups',
-                        onPressed: (!isWorking) ? _showManageBackups : null,
-                      ),
-                      const SizedBox(width: 4),
-                      IconButton(
-                        icon: _isCheckingForUpdates
-                            ? const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : const Icon(Icons.system_update_alt),
-                        tooltip: 'Update app',
-                        onPressed: _isCheckingForUpdates
-                            ? null
-                            : _performOneClickUpdate,
-                      ),
-                    ],
-                  ),
-
-                  if (_taskLabel.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    Card(
-                      color: Theme.of(context).colorScheme.primaryContainer,
-                      child: Padding(
-                        padding: const EdgeInsets.all(16.0),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              _taskLabel,
-                              style: Theme.of(context).textTheme.titleMedium,
-                            ),
-                            const SizedBox(height: 10),
-                            ClipRRect(
-                              borderRadius: BorderRadius.circular(6),
-                              child: LinearProgressIndicator(
-                                value: _taskProgress,
-                                minHeight: 10,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-
-                  if (_isCheckingForUpdates) ...[
-                    const SizedBox(height: 12),
-                    Card(
-                      child: Padding(
-                        padding: const EdgeInsets.all(12.0),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              _updateProgressLabel.isEmpty
-                                  ? 'Updating...'
-                                  : _updateProgressLabel,
-                            ),
-                            const SizedBox(height: 8),
-                            LinearProgressIndicator(
-                              value: _updateProgressValue,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
+      body: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 980),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                versions,
+                const SizedBox(height: 18),
+                _twoColumns(options, actions),
+              ],
             ),
           ),
-
-          // Live log panel
-        ],
+        ),
       ),
     );
   }

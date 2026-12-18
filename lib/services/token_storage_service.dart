@@ -1,11 +1,11 @@
 import 'dart:convert';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'secure_store.dart';
 import 'package:googleapis_auth/auth_io.dart';
 
 /// Securely stores and retrieves Google OAuth tokens
 class TokenStorageService {
   final Function(String) log;
-  final FlutterSecureStorage _storage = const FlutterSecureStorage();
+  final SecureStore _storage = SecureStore();
 
   static const String _accessTokenKey = 'google_access_token';
   static const String _refreshTokenKey = 'google_refresh_token';
@@ -20,37 +20,14 @@ class TokenStorageService {
     try {
       await log('Saving credentials to secure storage...');
 
-      // Store access token
-      await _storage.write(
-        key: _accessTokenKey,
-        value: credentials.accessToken.data,
-      );
-
-      // Store refresh token (if available)
-      if (credentials.refreshToken != null) {
-        await _storage.write(
-          key: _refreshTokenKey,
-          value: credentials.refreshToken!,
-        );
-      }
-
-      // Store expiry
-      await _storage.write(
-        key: _tokenExpiryKey,
-        value: credentials.accessToken.expiry.toIso8601String(),
-      );
-
-      // Store token type
-      await _storage.write(
-        key: _tokenTypeKey,
-        value: credentials.accessToken.type,
-      );
-
-      // Store scopes
-      await _storage.write(
-        key: _scopesKey,
-        value: json.encode(credentials.scopes),
-      );
+      await _storage.writeAll({
+        _accessTokenKey: credentials.accessToken.data,
+        if (credentials.refreshToken != null)
+          _refreshTokenKey: credentials.refreshToken!,
+        _tokenExpiryKey: credentials.accessToken.expiry.toIso8601String(),
+        _tokenTypeKey: credentials.accessToken.type,
+        _scopesKey: json.encode(credentials.scopes),
+      });
 
       await log('Credentials saved successfully');
       return true;
@@ -128,11 +105,7 @@ class TokenStorageService {
     try {
       await log('Clearing stored credentials...');
 
-      await _storage.delete(key: _accessTokenKey);
-      await _storage.delete(key: _refreshTokenKey);
-      await _storage.delete(key: _tokenExpiryKey);
-      await _storage.delete(key: _tokenTypeKey);
-      await _storage.delete(key: _scopesKey);
+      await _storage.clear();
 
       await log('Credentials cleared successfully');
       return true;

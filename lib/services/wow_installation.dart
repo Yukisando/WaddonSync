@@ -11,7 +11,18 @@ class WowFlavor {
   final String folder;
   final String path;
 
-  const WowFlavor({required this.folder, required this.path});
+  /// Other copies of the same version found in other WoW folders (ignored:
+  /// a backup holds one copy per version).
+  final List<String> duplicates;
+
+  const WowFlavor({
+    required this.folder,
+    required this.path,
+    this.duplicates = const [],
+  });
+
+  /// The WoW folder this version sits in.
+  String get root => folder.isEmpty ? path : p.dirname(path);
 
   String get label => flavorLabel(folder);
   String get wtfPath => p.join(path, 'WTF');
@@ -135,3 +146,92 @@ Map<String, Directory> detectArchiveFlavors(String extractRoot) {
   if (hasContent(extractRoot)) result[''] = root;
   return result;
 }
+
+bool _hasWtf(String dir) => Directory(p.join(dir, 'WTF')).existsSync();
+
+/// Game versions across several WoW folders (Retail on D:, Classic on C:...).
+/// A version found in more than one folder is kept once: the copy with a WTF
+/// folder (it has been played), else the first folder's copy. The others are
+/// listed in [WowFlavor.duplicates].
+List<WowFlavor> detectWowFlavorsInRoots(List<String> roots) {
+  final byFolder = <String, List<WowFlavor>>{};
+  final order = <String>[];
+  for (final root in roots) {
+    for (final f in detectWowFlavors(root)) {
+      final key = f.folder.toLowerCase();
+      if (!byFolder.containsKey(key)) order.add(key);
+      (byFolder[key] ??= []).add(f);
+    }
+  }
+  final result = <WowFlavor>[];
+  for (final key in order) {
+    final copies = byFolder[key]!;
+    final best = copies.firstWhere(
+      (c) => _hasWtf(c.path),
+      orElse: () => copies.first,
+    );
+    result.add(
+      WowFlavor(
+        folder: best.folder,
+        path: best.path,
+        duplicates: [
+          for (final c in copies)
+            if (c.path != best.path) c.path,
+        ],
+      ),
+    );
+  }
+  result.sort((a, b) {
+    if (a.folder == retailFolder) return -1;
+    if (b.folder == retailFolder) return 1;
+    return a.folder.compareTo(b.folder);
+  });
+  return result;
+}
+
+/// Same folder? (Windows paths: case and trailing slashes don't matter.)
+bool samePath(String a, String b) =>
+    p.normalize(a).toLowerCase() == p.normalize(b).toLowerCase();
+
+/// Looks for WoW folders on every drive, in the usual places, plus the folder
+/// Blizzard's installer writes to the registry. Returns roots that hold at
+/// least one game version.
+Future<List<String>> findWowRoots() async {
+  final candidates = <String>[];
+  for (var c = 'C'.codeUnitAt(0); c <= 'Z'.codeUnitAt(0); c++) {
+    final drive = '${String.fromCharCode(c)}:\\';
+    if (!Directory(drive).existsSync()) continue;
+    for (final rel in const [
+      'World of Warcraft',
+      r'Program Files (x86)\World of Warcraft',
+      r'Program Files\World of Warcraft',
+      r'Games\World of Warcraft',
+      r'Jeux\World of Warcraft',
+      r'Blizzard\World of Warcraft',
+      r'Battle.net\World of Warcraft',
+    ]) {
+      candidates.add(p.join(drive, rel));
+    }
+  }
+  try {
+    final r = await Process.run('reg', [
+      'query',
+      r'HKLM\SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft',
+      '/v',
+      'InstallPath',
+    ]);
+    final m = RegExp(r'InstallPath\s+REG_SZ\s+(.+)').firstMatch('${r.stdout}');
+    if (m != null)
+      candidates.add(normalizeWowRoot(_trimSlash(m.group(1)!.trim())));
+  } catch (_) {}
+
+  final found = <String>[];
+  for (final c in candidates) {
+    if (found.any((f) => samePath(f, c))) continue;
+    if (detectWowFlavors(c).isNotEmpty) found.add(c);
+  }
+  return found;
+}
+
+String _trimSlash(String s) =>
+    s.endsWith('\\') || s.endsWith('/') ? s.substring(0, s.length - 1) : s;

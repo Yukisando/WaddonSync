@@ -6,69 +6,36 @@ It is for players who want a simple way to save their addon setup, keep local ba
 
 ## What it does
 
-- Back up your WoW WTF and Interface folders.
-- Pick which game versions to back up and restore (Retail, Classic, Classic Era, Anniversary, PTRs, and any other `_version_` folder found in your WoW folder) with checkboxes.
-- Include or exclude SavedVariables, keybindings, and Config.wtf.
-- Restore local backups with restore filters.
-- Upload backups to Google Drive.
-- List, download, and delete cloud backups from the app.
-- Keep backup management in one place instead of manually copying folders around.
+- Back up your WoW WTF and Interface folders, locally or to Google Drive.
+- Finds World of Warcraft on every drive: game versions can live on different drives (Retail on D:, Classic on C:). Any other WoW folder can be added by hand.
+- Pick which game versions to back up and restore (Retail, Classic, Classic Era, Anniversary, PTRs, and any other `_version_` folder).
+- Include or exclude SavedVariables, keybindings, Config.wtf and addons.
+- Backups and restores run in one window with steps and a progress bar; a Google Drive backup only reports success once the file has been read back from Drive and matches (size and MD5).
+- Save slots on Google Drive: add a new save or overwrite one.
 
-## Platform
+## Download and install
 
-- Windows desktop only.
+Download `WaddonSync-Setup.exe` from the [latest release](https://github.com/Yukisando/WaddonSync/releases/latest) and run it. It installs for your Windows user only (`%LOCALAPPDATA%\Programs\WaddonSync`), with no admin prompt.
 
-## Downloads
+WaddonSync checks for updates at start, every day and when Settings opens, and installs them from Settings > Advanced settings > Updates (the download is checked against GitHub's SHA-256 digest). Uninstall from Settings > Advanced settings > Uninstall, or from Windows' Installed apps.
 
-Each GitHub release contains only two download options:
-
-- `WaddonSync-Installer-<version>.exe` - recommended for most users
-- `WaddonSync-Portable-<version>.zip` - no-install version
-
-### Which one should I use?
-
-Use the installer if you want the normal Windows app experience:
-
-- setup wizard
-- install folder selection
-- uninstall entry in Windows Installed Apps
-- easier for most users
-
-Use the portable zip if you want a self-contained copy you can extract and run anywhere you have write access.
-
-## Installation
-
-### Installer
-
-1. Download `WaddonSync-Installer-<version>.exe` from the latest release.
-2. Run the installer.
-3. Choose your install location.
-4. Launch WaddonSync from the Start menu or installed folder.
-
-### Portable
-
-1. Download `WaddonSync-Portable-<version>.zip` from the latest release.
-2. Extract the zip to a normal writable folder.
-3. Run `waddonsync.exe`.
-
-Do not run the app directly from inside the zip file.
+Copies older than 1.2.0 were installed in Program Files; the first update moves WaddonSync to your user folder and removes that copy (Windows asks once).
 
 ## Safety and trust
 
 Things users should know before using WaddonSync:
 
 - Releases are published on this GitHub repository.
-- Each release contains only the installer EXE and the portable ZIP.
+- Each release contains one file, `WaddonSync-Setup.exe`.
 - WaddonSync does not require a WaddonSync account, subscription, or paid service.
 - Google Drive support is optional.
 - If you connect Google Drive, the app only works with the Google account you authorize.
 
 ## First-time setup
 
-1. Select your World of Warcraft folder (the one containing `_retail_`, `_classic_`, etc.).
-2. Tick the game versions and choose what you want to include in backups.
-3. Create a local backup.
-4. If you want cloud backups, connect Google Drive inside the app.
+1. WaddonSync looks for World of Warcraft on every drive. If a version is missing, press **Add a WoW folder** and pick the folder that holds `_retail_`, `_classic_`, etc.
+2. Tick the game versions and choose what to include.
+3. Press **Back up to Google Drive** (signs in the first time) or **Back up on this PC**.
 
 ## Google Drive support
 
@@ -83,7 +50,7 @@ WaddonSync works with files on your machine and can optionally upload backup arc
 Things users should know:
 
 - Local settings and logs are stored on the local machine.
-- Google OAuth tokens are stored locally using secure storage.
+- The Google sign-in is stored locally, encrypted with Windows DPAPI for your Windows user.
 - Backups uploaded to Google Drive go to the Google account the user authorizes.
 - The app does not require a separate WaddonSync account.
 - Other users cannot use this repository to access your Google Drive account.
@@ -92,16 +59,18 @@ If you share logs when reporting a bug, review them first in case they include f
 
 ## Running from source
 
-If you build the app yourself and want Google Drive support enabled, create a local `dart_defines.json` file from `dart_defines.example.json` and run Flutter with `--dart-define-from-file=dart_defines.json`.
+Google Drive needs the OAuth client passed at build time:
+`flutter build windows --dart-define=GOOGLE_CLIENT_ID=... --dart-define=GOOGLE_CLIENT_SECRET=...` (without them the app runs with Drive disabled).
 
-If you build without those values, the app still runs, but Google Drive features stay disabled for that build.
+## Releasing
+
+Bump `version:` in `pubspec.yaml`, write `release-notes/vX.Y.Z.md`, commit, then push a tag `vX.Y.Z`. The workflow tests, builds, packs `WaddonSync-Setup.exe` with Inno Setup and publishes the release. Pushing to `main` alone ships nothing.
 
 ## Notes and limitations
 
 - Windows only.
 - World of Warcraft folder detection is best-effort. You can always choose the folder manually.
 - Unsigned builds may trigger SmartScreen or antivirus reputation warnings more often than signed builds.
-- One-click self-update behavior depends on install location and permissions.
 
 ## Reporting issues
 
@@ -109,6 +78,5 @@ If something breaks, open an issue with:
 
 - what you were trying to do
 - what happened instead
-- whether you used installer or portable
 - app version
 - relevant log lines if available

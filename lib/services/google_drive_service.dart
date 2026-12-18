@@ -119,7 +119,23 @@ class GoogleDriveService {
     // Close existing client if any
     _httpClient?.close();
 
-    _httpClient = _AuthenticatedClient(_credentials!);
+    // Refreshes the access token by itself (uploads can outlast its hour)
+    // and stores each new one.
+    final refreshing = _credentials!.refreshToken != null
+        ? autoRefreshingClient(
+            ClientId(
+              GoogleOAuthService.clientId,
+              GoogleOAuthService.clientSecret,
+            ),
+            _credentials!,
+            http.Client(),
+          )
+        : null;
+    refreshing?.credentialUpdates.listen((c) {
+      _credentials = c;
+      _tokenStorage.saveCredentials(c);
+    });
+    _httpClient = refreshing ?? _AuthenticatedClient(_credentials!);
     _driveApi = drive.DriveApi(_httpClient!);
     await log('Drive API client created');
   }
@@ -242,6 +258,31 @@ class GoogleDriveService {
       final err = 'Google Drive upload failed: $e\n$st';
       await log(err);
       return {'error': err};
+    }
+  }
+
+  /// What Drive holds for [fileId] right now (size and MD5 as Drive computed
+  /// them), to check an upload really landed. Null if it can't be read.
+  Future<({int size, String? md5, bool trashed, String name})?> fileInfo(
+    String fileId,
+  ) async {
+    try {
+      if (_driveApi == null && !await initialize()) return null;
+      final f =
+          await _driveApi!.files.get(
+                fileId,
+                $fields: 'id, name, size, md5Checksum, trashed',
+              )
+              as drive.File;
+      return (
+        size: int.tryParse(f.size ?? '') ?? -1,
+        md5: f.md5Checksum,
+        trashed: f.trashed ?? false,
+        name: f.name ?? '',
+      );
+    } catch (e, st) {
+      await log('Could not read file info for $fileId: $e\n$st');
+      return null;
     }
   }
 
