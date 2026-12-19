@@ -56,7 +56,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
-  Win32Window::Size size(1280, 720);
+  Win32Window::Size size(1040, 790);  // fits the main screen with no empty band
   if (!window.Create(L"WaddonSync", origin, size)) {
     MessageBox(NULL, L"Failed to create window", L"Error", MB_OK | MB_ICONERROR);
     if (hMutex) {

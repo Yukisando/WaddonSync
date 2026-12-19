@@ -91,7 +91,7 @@ class _HomePageState extends State<HomePage> {
     'Ready to waddle your addons to safety!',
     'Your UI took hours to perfect. Let\'s keep it safe.',
     'Back up before the next patch breaks something!',
-    'I guard SavedVariables with my life. And my horns.',
+    'I guard SavedVariables with my life. And my cape.',
   ];
   final _idleLine =
       _idleLines[DateTime.now().millisecondsSinceEpoch % _idleLines.length];
@@ -2876,30 +2876,37 @@ class _HomePageState extends State<HomePage> {
       _saveSettings();
     }
 
-    final versions = Section(
+    final folderButtons = Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        OutlinedButton.icon(
+          onPressed: isWorking ? null : () => _attemptAutoDetect(force: true),
+          icon: const Icon(Icons.travel_explore, size: 18),
+          label: const Text('Find on all drives'),
+        ),
+        OutlinedButton.icon(
+          onPressed: isWorking ? null : pickWowRootFolder,
+          icon: const Icon(Icons.create_new_folder_outlined, size: 18),
+          label: const Text('Add a WoW folder'),
+        ),
+      ],
+    );
+
+    Widget versions({bool expand = false, Widget? trailing}) => Section(
       title: 'Game versions',
       icon: Icons.shield_outlined,
+      expand: expand,
+      trailing: trailing,
       info:
           'WaddonSync looks for World of Warcraft on every drive. Versions can '
           'sit on different drives (Retail on D:, Classic on C:). If one is '
           'missing, add its "World of Warcraft" folder.',
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          TextButton(
-            onPressed: isWorking ? null : () => _attemptAutoDetect(force: true),
-            child: const Text('Find on all drives'),
-          ),
-          const SizedBox(width: 4),
-          OutlinedButton.icon(
-            onPressed: isWorking ? null : pickWowRootFolder,
-            icon: const Icon(Icons.create_new_folder_outlined, size: 18),
-            label: const Text('Add a WoW folder'),
-          ),
-        ],
-      ),
-      child: !hasWowFolder || detectedFlavors.isEmpty
-          ? Padding(
+          if (!hasWowFolder || detectedFlavors.isEmpty)
+            Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
               child: Text(
                 hasWowFolder
@@ -2910,7 +2917,8 @@ class _HomePageState extends State<HomePage> {
                 style: TextStyle(color: c.textSecondary),
               ),
             )
-          : Column(
+          else
+            Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 for (final flavor in detectedFlavors)
@@ -3011,10 +3019,15 @@ class _HomePageState extends State<HomePage> {
                 ),
               ],
             ),
+          const SizedBox(height: 12),
+          folderButtons,
+        ],
+      ),
     );
 
-    final options = Section(
+    Widget options({bool expand = false}) => Section(
       title: 'What to back up',
+      expand: expand,
       icon: Icons.backpack_outlined,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -3063,97 +3076,203 @@ class _HomePageState extends State<HomePage> {
       ),
     );
 
-    final actions = Section(
-      title: 'Back up and restore',
-      icon: Icons.sync,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Mascot(line: _mascotLine, busy: isWorking),
-          const SizedBox(height: 14),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              FilledButton.icon(
-                onPressed: canBackUp ? handleUploadAndRegister : null,
-                icon: const Icon(Icons.cloud_upload_outlined, size: 18),
-                label: const Text('Back up to Google Drive'),
-              ),
-              OutlinedButton.icon(
-                onPressed: canBackUp ? handleCreateZip : null,
-                icon: const Icon(Icons.save_outlined, size: 18),
-                label: const Text('Back up on this PC'),
-              ),
-              OutlinedButton.icon(
-                onPressed: !isWorking && hasWowFolder
-                    ? _applyLatestLocal
-                    : null,
-                icon: const Icon(Icons.settings_backup_restore, size: 18),
-                label: const Text('Restore the latest backup'),
-              ),
-              OutlinedButton.icon(
-                onPressed: !isWorking ? _showManageBackups : null,
-                icon: const Icon(Icons.inventory_2_outlined, size: 18),
-                label: const Text('Manage backups'),
-              ),
-            ],
+    // Compact, so the header row it sits in keeps the same height as the
+    // other section headers.
+    const tight = BoxConstraints.tightFor(width: 34, height: 28);
+    final toolbar = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          constraints: tight,
+          padding: EdgeInsets.zero,
+          tooltip: 'Open my Google Drive saves',
+          icon: const Icon(Icons.cloud_outlined),
+          onPressed: _openDriveFolder,
+        ),
+        IconButton(
+          constraints: tight,
+          padding: EdgeInsets.zero,
+          tooltip: updateDot ? 'Settings · update available' : 'Settings',
+          icon: Badge(
+            isLabelVisible: updateDot,
+            backgroundColor: c.accent,
+            smallSize: 8,
+            child: const Icon(Icons.settings_outlined),
           ),
-          if (_taskLabel.isNotEmpty) ...[
-            const SizedBox(height: 14),
-            Text(_taskLabel, style: TextStyle(color: c.textSecondary)),
-            const SizedBox(height: 8),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(5),
-              child: LinearProgressIndicator(
-                value: _taskProgress,
-                minHeight: 8,
-              ),
-            ),
-          ],
-        ],
-      ),
+          onPressed: _showSettings,
+        ),
+      ],
     );
 
-    return Scaffold(
-      // No title: Windows' own title bar already shows the icon and name.
-      appBar: AppBar(
-        toolbarHeight: 44,
-        actions: [
-          IconButton(
-            tooltip: 'Open my Google Drive saves',
-            icon: const Icon(Icons.cloud_outlined),
-            onPressed: _openDriveFolder,
-          ),
-          IconButton(
-            tooltip: updateDot ? 'Settings · update available' : 'Settings',
-            icon: Badge(
-              isLabelVisible: updateDot,
-              backgroundColor: c.accent,
-              smallSize: 8,
-              child: const Icon(Icons.settings_outlined),
-            ),
-            onPressed: _showSettings,
-          ),
-          const SizedBox(width: 12),
-        ],
+    final actionButtons = [
+      FilledButton.icon(
+        onPressed: canBackUp ? handleUploadAndRegister : null,
+        icon: const Icon(Icons.cloud_upload_outlined, size: 18),
+        label: const Text('Back up to Google Drive'),
       ),
-      body: Align(
-        alignment: Alignment.topCenter,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 980),
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
-            child: Column(
+      OutlinedButton.icon(
+        onPressed: canBackUp ? handleCreateZip : null,
+        icon: const Icon(Icons.save_outlined, size: 18),
+        label: const Text('Back up on this PC'),
+      ),
+      OutlinedButton.icon(
+        onPressed: !isWorking && hasWowFolder ? _applyLatestLocal : null,
+        icon: const Icon(Icons.settings_backup_restore, size: 18),
+        label: const Text('Restore the latest backup'),
+      ),
+      OutlinedButton.icon(
+        onPressed: !isWorking ? _showManageBackups : null,
+        icon: const Icon(Icons.inventory_2_outlined, size: 18),
+        label: const Text('Manage backups'),
+      ),
+    ];
+
+    final taskStatus = _taskLabel.isEmpty
+        ? null
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SizedBox(height: 14),
+              Text(_taskLabel, style: TextStyle(color: c.textSecondary)),
+              const SizedBox(height: 8),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(5),
+                child: LinearProgressIndicator(
+                  value: _taskProgress,
+                  minHeight: 8,
+                ),
+              ),
+            ],
+          );
+
+    // Stretched (tall window): full-width buttons on top, the penguin
+    // standing at the bottom of the card. Otherwise a compact stack.
+    Widget actions({bool expand = false, Widget? trailing}) => Section(
+      title: 'Back up and restore',
+      icon: Icons.sync,
+      expand: expand,
+      trailing: trailing,
+      child: expand
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final b in actionButtons) ...[b, const SizedBox(height: 8)],
+                ?taskStatus,
+                const SizedBox(height: 12),
+                // The penguin grows into whatever room the card has left.
+                Expanded(
+                  child: LayoutBuilder(
+                    builder: (context, room) => Align(
+                      alignment: Alignment.bottomCenter,
+                      child: Mascot(
+                        line: _mascotLine,
+                        busy: isWorking,
+                        // Leave the bubble at least half the card's width.
+                        size: [
+                          room.maxHeight - 8,
+                          room.maxWidth * 0.4,
+                          200.0,
+                        ].reduce((a, b) => a < b ? a : b).clamp(84.0, 200.0),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            )
+          : Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                versions,
-                const SizedBox(height: 18),
-                _twoColumns(options, actions),
+                Mascot(line: _mascotLine, busy: isWorking),
+                const SizedBox(height: 14),
+                Wrap(spacing: 8, runSpacing: 8, children: actionButtons),
+                ?taskStatus,
               ],
             ),
-          ),
-        ),
+    );
+
+    const gap = 16.0;
+    return Scaffold(
+      body: LayoutBuilder(
+        builder: (context, box) {
+          final pad = EdgeInsets.fromLTRB(
+            gap,
+            box.maxWidth < 700 ? 8 : gap,
+            gap,
+            gap,
+          );
+          // Short and wide: three columns that fill the window's height.
+          if (box.maxWidth >= 1100 &&
+              box.maxHeight < 700 &&
+              box.maxHeight >= 480) {
+            return Padding(
+              padding: pad,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(flex: 5, child: versions(expand: true)),
+                  const SizedBox(width: gap),
+                  Expanded(flex: 4, child: options(expand: true)),
+                  const SizedBox(width: gap),
+                  Expanded(
+                    flex: 4,
+                    child: actions(expand: true, trailing: toolbar),
+                  ),
+                ],
+              ),
+            );
+          }
+          // Versions on top, options and actions below. Tall enough: the
+          // bottom cards reach the window's bottom edge. Too short: natural
+          // sizes and the page scrolls.
+          if (box.maxWidth >= 720) {
+            final fill = box.maxHeight >= 730;
+            final bottom = Row(
+              crossAxisAlignment: fill
+                  ? CrossAxisAlignment.stretch
+                  : CrossAxisAlignment.start,
+              children: [
+                Expanded(child: options(expand: fill)),
+                const SizedBox(width: gap),
+                Expanded(child: actions(expand: fill)),
+              ],
+            );
+            final top = versions(trailing: toolbar);
+            if (fill) {
+              return Padding(
+                padding: pad,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    top,
+                    const SizedBox(height: gap),
+                    Expanded(child: bottom),
+                  ],
+                ),
+              );
+            }
+            return SingleChildScrollView(
+              padding: pad,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [top, const SizedBox(height: gap), bottom],
+              ),
+            );
+          }
+          // Narrow: one column.
+          return SingleChildScrollView(
+            padding: pad,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                versions(trailing: toolbar),
+                const SizedBox(height: gap),
+                actions(),
+                const SizedBox(height: gap),
+                options(),
+              ],
+            ),
+          );
+        },
       ),
     );
   }

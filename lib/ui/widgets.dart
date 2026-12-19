@@ -16,10 +16,14 @@ class Section extends StatelessWidget {
   final Widget? trailing;
   final EdgeInsets padding;
 
+  /// Fill the height the parent gives (the card stretches to the bottom).
+  final bool expand;
+
   const Section({
     super.key,
     required this.title,
     required this.child,
+    this.expand = false,
     this.icon,
     this.info,
     this.trailing,
@@ -29,8 +33,18 @@ class Section extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = Palette.of(context);
+    final card = Container(
+      margin: const EdgeInsets.only(bottom: 4),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(18),
+        boxShadow: [BoxShadow(color: c.cardBorder, offset: const Offset(0, 4))],
+      ),
+      child: Card(
+        child: Padding(padding: padding, child: child),
+      ),
+    );
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(2, 0, 2, 10),
@@ -63,17 +77,7 @@ class Section extends StatelessWidget {
             ],
           ),
         ),
-        DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(18),
-            boxShadow: [
-              BoxShadow(color: c.cardBorder, offset: const Offset(0, 4)),
-            ],
-          ),
-          child: Card(
-            child: Padding(padding: padding, child: child),
-          ),
-        ),
+        expand ? Expanded(child: card) : card,
       ],
     );
   }
