@@ -45,6 +45,7 @@ class Palette extends ThemeExtension<Palette> {
   static const gold = Color(0xFFF2B33D); // right sync arrow, horns
   static const goldHover = Color(0xFFF7C45E);
   static const goldPressed = Color(0xFFD99A26);
+  static const goldEdge = Color(0xFFB0760F); // button rim, reads on navy and parchment
   static const tabard = Color(0xFF2E6FB8);
   static const beak = Color(0xFFF08A2C);
 
@@ -57,7 +58,7 @@ class Palette extends ThemeExtension<Palette> {
         dark: true,
         window: Color(0xFF0E1A28),
         card: Color(0xFF16263A),
-        cardBorder: Color(0xFF0A131E),
+        cardBorder: Color(0xFF060C14),
         text: Color(0xFFF3F7FB),
         textSecondary: Color(0xFFA9BED3),
         textDisabled: Color(0xFF5D7187),
@@ -240,7 +241,7 @@ ThemeData buildTheme(Palette c) {
         side: WidgetStateProperty.resolveWith(
           (s) => s.contains(WidgetState.disabled)
               ? BorderSide(color: c.controlBorder)
-              : const BorderSide(color: Palette.navy, width: 2),
+              : const BorderSide(color: Palette.goldEdge, width: 2),
         ),
         overlayColor: const WidgetStatePropertyAll(Colors.transparent),
       ),

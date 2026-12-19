@@ -3118,6 +3118,7 @@ class _HomePageState extends State<HomePage> {
     return Scaffold(
       // No title: Windows' own title bar already shows the icon and name.
       appBar: AppBar(
+        toolbarHeight: 44,
         actions: [
           IconButton(
             tooltip: 'Open my Google Drive saves',
