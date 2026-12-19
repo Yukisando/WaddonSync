@@ -28,63 +28,23 @@ Future<void> main() async {
     FlutterError.presentError(details);
   };
   await Updater.init();
-  final accent = await Accent.load();
 
-  runZonedGuarded(() => runApp(MyApp(accent: accent)), (error, stack) {
+  runZonedGuarded(() => runApp(const MyApp()), (error, stack) {
     debugPrint('Unhandled Zone error: $error');
     debugPrint('$stack');
   });
 }
 
-class MyApp extends StatefulWidget {
-  final Accent accent;
-  const MyApp({super.key, required this.accent});
-
-  @override
-  State<MyApp> createState() => _MyAppState();
-}
-
-/// Follows Windows light/dark and the Windows accent colour, live.
-class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
-  late Accent _accent = widget.accent;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    super.dispose();
-  }
-
-  Future<void> _reloadAccent() async {
-    final a = await Accent.load();
-    if (mounted && (a.light != _accent.light || a.dark != _accent.dark)) {
-      setState(() => _accent = a);
-    }
-  }
-
-  @override
-  void didChangePlatformBrightness() {
-    setState(() {});
-    _reloadAccent();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _reloadAccent();
-  }
+class MyApp extends StatelessWidget {
+  const MyApp({super.key});
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'WaddonSync',
       debugShowCheckedModeBanner: false,
-      theme: buildTheme(Palette.build(dark: false, accent: _accent)),
-      darkTheme: buildTheme(Palette.build(dark: true, accent: _accent)),
+      theme: buildTheme(Palette.build(dark: false)),
+      darkTheme: buildTheme(Palette.build(dark: true)),
       themeMode: ThemeMode.system,
       builder: (context, child) => Stack(children: [?child, const ToastHost()]),
       home: const HomePage(),
@@ -125,6 +85,32 @@ class _HomePageState extends State<HomePage> {
       .toList();
 
   bool get hasWowFolder => wowRoots.isNotEmpty;
+
+  // What the penguin says when nothing is going on (one per launch).
+  static const _idleLines = [
+    'Ready to waddle your addons to safety!',
+    'Your UI took hours to perfect. Let\'s keep it safe.',
+    'Back up before the next patch breaks something!',
+    'I guard SavedVariables with my life. And my horns.',
+  ];
+  final _idleLine =
+      _idleLines[DateTime.now().millisecondsSinceEpoch % _idleLines.length];
+
+  String get _mascotLine {
+    if (isWorking) return 'Packing things up... hold my helmet.';
+    if (!hasWowFolder) {
+      return 'I can\'t find World of Warcraft. Help me look with '
+          '"Find on all drives"?';
+    }
+    if (detectedFlavors.isEmpty) {
+      return 'No game versions in there. Point me at the folder that holds '
+          '_retail_ or _classic_.';
+    }
+    if (selectedFlavors.isEmpty) {
+      return 'Tick a game version and I\'ll pack it up.';
+    }
+    return _idleLine;
+  }
 
   /// Adds a WoW folder. Returns how many new game versions it brought.
   int _addWowRoot(String path) {
@@ -2892,6 +2878,7 @@ class _HomePageState extends State<HomePage> {
 
     final versions = Section(
       title: 'Game versions',
+      icon: Icons.shield_outlined,
       info:
           'WaddonSync looks for World of Warcraft on every drive. Versions can '
           'sit on different drives (Retail on D:, Classic on C:). If one is '
@@ -3028,6 +3015,7 @@ class _HomePageState extends State<HomePage> {
 
     final options = Section(
       title: 'What to back up',
+      icon: Icons.backpack_outlined,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -3077,9 +3065,12 @@ class _HomePageState extends State<HomePage> {
 
     final actions = Section(
       title: 'Back up and restore',
+      icon: Icons.sync,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          Mascot(line: _mascotLine, busy: isWorking),
+          const SizedBox(height: 14),
           Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -3125,15 +3116,8 @@ class _HomePageState extends State<HomePage> {
     );
 
     return Scaffold(
+      // No title: Windows' own title bar already shows the icon and name.
       appBar: AppBar(
-        titleSpacing: 20,
-        title: Row(
-          children: [
-            Image.asset('assets/icon.png', width: 28, height: 28),
-            const SizedBox(width: 10),
-            const Text('WaddonSync'),
-          ],
-        ),
         actions: [
           IconButton(
             tooltip: 'Open my Google Drive saves',

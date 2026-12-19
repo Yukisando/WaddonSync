@@ -1,10 +1,8 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 
-/// ColdSnap tray-tools look (Keywee, Cropodile), in Flutter: Windows 11
-/// light/dark colours, the user's Windows accent colour, Cooldown Sans, flat.
-/// Same tokens as the windows-app skeleton's Theme.cs.
+/// WaddonSync's own look, taken from the penguin logo: night-navy, ice cyan
+/// and loot gold, chunky rounded controls. Deliberately not the ColdSnap
+/// tray-tools look (Nathan, 2026-12-19: "a more fun design for this app").
 @immutable
 class Palette extends ThemeExtension<Palette> {
   final bool dark;
@@ -36,59 +34,66 @@ class Palette extends ThemeExtension<Palette> {
     required this.onAccent,
   });
 
-  static const success = Color(0xFF3FA34D);
-  static const warning = Color(0xFFE89A1E);
-  static const error = Color(0xFFE04B3F);
+  static const success = Color(0xFF3FBF6A);
+  static const warning = Color(0xFFF2B33D);
+  static const error = Color(0xFFE5533F);
+
+  // Logo colours.
+  static const navy = Color(0xFF14304A); // outline ink
+  static const ice = Color(0xFF3FD3DE); // left sync arrow
+  static const iceDeep = Color(0xFF0E8C9C);
+  static const gold = Color(0xFFF2B33D); // right sync arrow, horns
+  static const goldHover = Color(0xFFF7C45E);
+  static const goldPressed = Color(0xFFD99A26);
+  static const tabard = Color(0xFF2E6FB8);
+  static const beak = Color(0xFFF08A2C);
 
   static Palette of(BuildContext context) =>
       Theme.of(context).extension<Palette>()!;
 
-  factory Palette.build({required bool dark, required Accent accent}) {
+  factory Palette.build({required bool dark}) {
     if (dark) {
-      final a = accent.light;
-      return Palette(
+      return const Palette(
         dark: true,
-        window: const Color(0xFF202020),
-        card: const Color(0xFF2B2B2B),
-        cardBorder: const Color(0xFF1D1D1D),
-        text: const Color(0xFFFFFFFF),
-        textSecondary: const Color(0xFFC8C8C8),
-        textDisabled: const Color(0xFF787878),
-        control: const Color(0xFF373737),
-        controlHover: const Color(0xFF3D3D3D),
-        controlPressed: const Color(0xFF323232),
-        controlBorder: const Color(0xFF454545),
-        controlStrong: const Color(0xFF9A9A9A),
-        selection: const Color(0xFF3A3A3A),
-        accent: a,
-        accentHover: blend(a, const Color(0xFF202020), 0.9),
-        accentPressed: blend(a, const Color(0xFF202020), 0.8),
-        onAccent: onColor(a),
+        window: Color(0xFF0E1A28),
+        card: Color(0xFF16263A),
+        cardBorder: Color(0xFF0A131E),
+        text: Color(0xFFF3F7FB),
+        textSecondary: Color(0xFFA9BED3),
+        textDisabled: Color(0xFF5D7187),
+        control: Color(0xFF1E3350),
+        controlHover: Color(0xFF26405F),
+        controlPressed: Color(0xFF1A2D46),
+        controlBorder: Color(0xFF2F4D70),
+        controlStrong: Color(0xFF7F9AB6),
+        selection: Color(0xFF24405F),
+        accent: ice,
+        accentHover: Color(0xFF6BE0E8),
+        accentPressed: Color(0xFF2BB6C0),
+        onAccent: navy,
       );
     }
-    final a = accent.dark;
-    return Palette(
+    return const Palette(
       dark: false,
-      window: const Color(0xFFF3F3F3),
-      card: const Color(0xFFFBFBFB),
-      cardBorder: const Color(0xFFE5E5E5),
-      text: const Color(0xFF1B1B1B),
-      textSecondary: const Color(0xFF5F5F5F),
-      textDisabled: const Color(0xFFA0A0A0),
-      control: const Color(0xFFFEFEFE),
-      controlHover: const Color(0xFFF6F6F6),
-      controlPressed: const Color(0xFFF0F0F0),
-      controlBorder: const Color(0xFFD6D6D6),
-      controlStrong: const Color(0xFF8A8A8A),
-      selection: const Color(0xFFEBEBEB),
-      accent: a,
-      accentHover: blend(a, const Color(0xFFF3F3F3), 0.9),
-      accentPressed: blend(a, const Color(0xFFF3F3F3), 0.8),
-      onAccent: onColor(a),
+      window: Color(0xFFF3EFE4),
+      card: Color(0xFFFFFCF5),
+      cardBorder: Color(0xFFD8CDB4),
+      text: navy,
+      textSecondary: Color(0xFF52687E),
+      textDisabled: Color(0xFFA3AEB9),
+      control: Color(0xFFFFFFFF),
+      controlHover: Color(0xFFF6F0E2),
+      controlPressed: Color(0xFFEDE5D2),
+      controlBorder: Color(0xFFCFC2A6),
+      controlStrong: Color(0xFF7D8B99),
+      selection: Color(0xFFE9F6F7),
+      accent: iceDeep,
+      accentHover: Color(0xFF13A0B1),
+      accentPressed: Color(0xFF0A7482),
+      onAccent: Color(0xFFFFFFFF),
     );
   }
 
-  /// Black or white, whichever reads better on [c] (grey accents exist).
   static Color onColor(Color c) => c.computeLuminance() > 0.22
       ? const Color(0xFF000000)
       : const Color(0xFFFFFFFF);
@@ -103,42 +108,6 @@ class Palette extends ThemeExtension<Palette> {
   Palette lerp(Palette? other, double t) => t < 0.5 ? this : (other ?? this);
 }
 
-/// The Windows accent colour: a lighter shade for dark backgrounds and a
-/// darker one for light backgrounds, as Windows 11 does.
-class Accent {
-  final Color light, dark;
-  const Accent(this.light, this.dark);
-  static const fallback = Accent(Color(0xFF60CDFF), Color(0xFF005FB8));
-
-  /// Reads HKCU\...\Explorer\Accent AccentPalette (Light2 and Dark1).
-  static Future<Accent> load() async {
-    if (!Platform.isWindows) return fallback;
-    try {
-      final r = await Process.run('reg', [
-        'query',
-        r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent',
-        '/v',
-        'AccentPalette',
-      ]);
-      final m = RegExp(
-        r'AccentPalette\s+REG_BINARY\s+([0-9A-Fa-f]+)',
-      ).firstMatch('${r.stdout}');
-      if (m != null) {
-        final hex = m.group(1)!;
-        int byte(int i) =>
-            int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);
-        if (hex.length >= 64) {
-          return Accent(
-            Color.fromARGB(255, byte(4), byte(5), byte(6)),
-            Color.fromARGB(255, byte(16), byte(17), byte(18)),
-          );
-        }
-      }
-    } catch (_) {}
-    return fallback;
-  }
-}
-
 const String appFont = 'Cooldown Sans';
 
 ThemeData buildTheme(Palette c) {
@@ -148,8 +117,8 @@ ThemeData buildTheme(Palette c) {
     onPrimary: c.onAccent,
     primaryContainer: Palette.blend(c.accent, c.card, 0.18),
     onPrimaryContainer: c.text,
-    secondary: c.accent,
-    onSecondary: c.onAccent,
+    secondary: Palette.gold,
+    onSecondary: Palette.navy,
     secondaryContainer: c.selection,
     onSecondaryContainer: c.text,
     tertiary: c.accent,
@@ -187,12 +156,14 @@ ThemeData buildTheme(Palette c) {
     bodyColor: c.text,
     displayColor: c.text,
   );
-  final shape6 = RoundedRectangleBorder(borderRadius: BorderRadius.circular(6));
+  final shape6 = RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(12),
+  );
   ButtonStyle controlButton() => ButtonStyle(
     elevation: const WidgetStatePropertyAll(0),
     shape: WidgetStatePropertyAll(shape6),
     padding: const WidgetStatePropertyAll(
-      EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      EdgeInsets.symmetric(horizontal: 16, vertical: 13),
     ),
     textStyle: const WidgetStatePropertyAll(
       TextStyle(fontFamily: appFont, fontSize: 14, fontWeight: FontWeight.w600),
@@ -227,8 +198,8 @@ ThemeData buildTheme(Palette c) {
       margin: EdgeInsets.zero,
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
-        side: BorderSide(color: c.cardBorder),
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: c.cardBorder, width: 2),
       ),
     ),
     dialogTheme: DialogThemeData(
@@ -236,8 +207,8 @@ ThemeData buildTheme(Palette c) {
       surfaceTintColor: Colors.transparent,
       elevation: 0,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
-        side: BorderSide(color: c.controlBorder),
+        borderRadius: BorderRadius.circular(20),
+        side: BorderSide(color: c.cardBorder, width: 2),
       ),
       titleTextStyle: TextStyle(
         fontFamily: appFont,
@@ -257,13 +228,19 @@ ThemeData buildTheme(Palette c) {
           (s) => s.contains(WidgetState.disabled)
               ? c.control
               : s.contains(WidgetState.pressed)
-              ? c.accentPressed
+              ? Palette.goldPressed
               : s.contains(WidgetState.hovered)
-              ? c.accentHover
-              : c.accent,
+              ? Palette.goldHover
+              : Palette.gold,
         ),
         foregroundColor: WidgetStateProperty.resolveWith(
-          (s) => s.contains(WidgetState.disabled) ? c.textDisabled : c.onAccent,
+          (s) =>
+              s.contains(WidgetState.disabled) ? c.textDisabled : Palette.navy,
+        ),
+        side: WidgetStateProperty.resolveWith(
+          (s) => s.contains(WidgetState.disabled)
+              ? BorderSide(color: c.controlBorder)
+              : const BorderSide(color: Palette.navy, width: 2),
         ),
         overlayColor: const WidgetStatePropertyAll(Colors.transparent),
       ),
@@ -297,7 +274,9 @@ ThemeData buildTheme(Palette c) {
         foregroundColor: WidgetStateProperty.resolveWith(
           (s) => s.contains(WidgetState.disabled) ? c.textDisabled : c.text,
         ),
-        side: WidgetStatePropertyAll(BorderSide(color: c.controlBorder)),
+        side: WidgetStatePropertyAll(
+          BorderSide(color: c.controlBorder, width: 1.5),
+        ),
         overlayColor: const WidgetStatePropertyAll(Colors.transparent),
       ),
     ),
@@ -326,7 +305,7 @@ ThemeData buildTheme(Palette c) {
       ),
       checkColor: WidgetStatePropertyAll(c.onAccent),
       side: BorderSide(color: c.controlStrong, width: 1.5),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
       overlayColor: const WidgetStatePropertyAll(Colors.transparent),
     ),
     switchTheme: SwitchThemeData(
@@ -358,8 +337,8 @@ ThemeData buildTheme(Palette c) {
     tooltipTheme: TooltipThemeData(
       decoration: BoxDecoration(
         color: c.card,
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: c.controlBorder),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: c.controlBorder, width: 1.5),
       ),
       textStyle: TextStyle(fontFamily: appFont, fontSize: 12, color: c.text),
       waitDuration: const Duration(milliseconds: 400),
@@ -378,23 +357,23 @@ ThemeData buildTheme(Palette c) {
       surfaceTintColor: Colors.transparent,
       elevation: 0,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
-        side: BorderSide(color: c.controlBorder),
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: c.controlBorder, width: 1.5),
       ),
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: c.control,
       border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(10),
         borderSide: BorderSide(color: c.controlBorder),
       ),
       enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(10),
         borderSide: BorderSide(color: c.controlBorder),
       ),
       focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(10),
         borderSide: BorderSide(color: c.accent, width: 2),
       ),
     ),

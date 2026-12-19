@@ -20,6 +20,9 @@ class TaskController extends ChangeNotifier {
   /// update from a toast, wait for it).
   static bool busy = false;
 
+  /// Outcome of the last finished task (true = it worked), for the mascot.
+  static final lastResult = ValueNotifier<bool?>(null);
+
   final String title;
   final List<String> steps;
   int _current = -1;
@@ -56,6 +59,8 @@ class TaskController extends ChangeNotifier {
   }) {
     _outcome = warning ? _Outcome.warning : _Outcome.success;
     _headline = headline;
+    lastResult.value = null; // so two wins in a row both notify
+    lastResult.value = true;
     _lines = lines;
     _current = steps.length;
     notifyListeners();
@@ -64,6 +69,8 @@ class TaskController extends ChangeNotifier {
   void fail(String message, {String? details}) {
     _outcome = _Outcome.failure;
     _headline = message;
+    lastResult.value = null;
+    lastResult.value = false;
     _errorDetails = details;
     notifyListeners();
   }

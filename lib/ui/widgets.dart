@@ -1,13 +1,17 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'task_dialog.dart';
 import 'theme.dart';
 
-/// A titled card, like the skeleton's Settings `Section`: title (+ optional
-/// (i) help) above a flat card.
+/// A titled card: a gold icon badge and title above a chunky card with a
+/// solid "sticker" drop under it.
 class Section extends StatelessWidget {
   final String title;
   final String? info;
+  final IconData? icon;
   final Widget child;
   final Widget? trailing;
   final EdgeInsets padding;
@@ -16,9 +20,10 @@ class Section extends StatelessWidget {
     super.key,
     required this.title,
     required this.child,
+    this.icon,
     this.info,
     this.trailing,
-    this.padding = const EdgeInsets.all(14),
+    this.padding = const EdgeInsets.all(16),
   });
 
   @override
@@ -28,13 +33,26 @@ class Section extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(2, 0, 2, 8),
+          padding: const EdgeInsets.fromLTRB(2, 0, 2, 10),
           child: Row(
             children: [
+              if (icon != null) ...[
+                Container(
+                  width: 28,
+                  height: 28,
+                  decoration: BoxDecoration(
+                    color: Palette.gold,
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(color: Palette.navy, width: 2),
+                  ),
+                  child: Icon(icon, size: 16, color: Palette.navy),
+                ),
+                const SizedBox(width: 10),
+              ],
               Text(
                 title,
                 style: TextStyle(
-                  fontSize: 14,
+                  fontSize: 16,
                   fontWeight: FontWeight.w600,
                   color: c.text,
                 ),
@@ -45,12 +63,189 @@ class Section extends StatelessWidget {
             ],
           ),
         ),
-        Card(
-          child: Padding(padding: padding, child: child),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            boxShadow: [
+              BoxShadow(color: c.cardBorder, offset: const Offset(0, 4)),
+            ],
+          ),
+          child: Card(
+            child: Padding(padding: padding, child: child),
+          ),
         ),
       ],
     );
   }
+}
+
+/// The penguin, bobbing beside a speech bubble. It hops when a task
+/// succeeds, droops when one fails, and bobs faster while [busy].
+class Mascot extends StatefulWidget {
+  final String line;
+  final bool busy;
+  final double size;
+  const Mascot({
+    super.key,
+    required this.line,
+    this.busy = false,
+    this.size = 92,
+  });
+
+  @override
+  State<Mascot> createState() => _MascotState();
+}
+
+class _MascotState extends State<Mascot> with TickerProviderStateMixin {
+  late final _bob = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 2400),
+  )..repeat();
+  late final _hop = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 700),
+  );
+  bool? _mood; // true = cheering, false = sad, null = calm
+  DateTime _moodAt = DateTime(0);
+
+  @override
+  void initState() {
+    super.initState();
+    TaskController.lastResult.addListener(_onResult);
+  }
+
+  void _onResult() {
+    final r = TaskController.lastResult.value;
+    if (r == null || !mounted) return;
+    setState(() {
+      _mood = r;
+      _moodAt = DateTime.now();
+    });
+    if (r) _hop.forward(from: 0);
+    Future.delayed(const Duration(seconds: 25), () {
+      if (mounted && DateTime.now().difference(_moodAt).inSeconds >= 24) {
+        setState(() => _mood = null);
+      }
+    });
+  }
+
+  @override
+  void didUpdateWidget(Mascot old) {
+    super.didUpdateWidget(old);
+    if (widget.busy != old.busy) {
+      _bob.duration = Duration(milliseconds: widget.busy ? 700 : 2400);
+      _bob.repeat();
+      if (widget.busy) _mood = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    TaskController.lastResult.removeListener(_onResult);
+    _bob.dispose();
+    _hop.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final line = widget.busy
+        ? widget.line
+        : _mood == true
+        ? 'All safe and sound! Your addons are tucked away.'
+        : _mood == false
+        ? "Oof, that one didn't work. The details are in the window."
+        : widget.line;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        AnimatedBuilder(
+          animation: Listenable.merge([_bob, _hop]),
+          builder: (context, child) {
+            final t = _bob.value * 2 * math.pi;
+            final bob = math.sin(t) * (widget.busy ? 3 : 4);
+            final hop = math.sin(_hop.value * math.pi) * -18;
+            final tilt = widget.busy
+                ? math.sin(t) * 0.06
+                : _mood == false
+                ? -0.08
+                : math.sin(_hop.value * 2 * math.pi) * 0.08;
+            return Transform.translate(
+              offset: Offset(0, bob + hop),
+              child: Transform.rotate(angle: tilt, child: child),
+            );
+          },
+          child: Image.asset(
+            'assets/icon.png',
+            width: widget.size,
+            height: widget.size,
+            filterQuality: FilterQuality.medium,
+          ),
+        ),
+        const SizedBox(width: 6),
+        Flexible(child: _SpeechBubble(line)),
+      ],
+    );
+  }
+}
+
+class _SpeechBubble extends StatelessWidget {
+  final String text;
+  const _SpeechBubble(this.text);
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Palette.of(context);
+    final fill = c.dark ? c.control : c.window;
+    return CustomPaint(
+      painter: _TailPainter(fill: fill, stroke: c.controlBorder),
+      child: Container(
+        margin: const EdgeInsets.only(left: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: fill,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: c.controlBorder, width: 1.5),
+        ),
+        child: AnimatedSwitcher(
+          duration: const Duration(milliseconds: 250),
+          child: Text(
+            text,
+            key: ValueKey(text),
+            style: TextStyle(fontSize: 14, color: c.text, height: 1.35),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The bubble's little tail, pointing left at the penguin.
+class _TailPainter extends CustomPainter {
+  final Color fill, stroke;
+  _TailPainter({required this.fill, required this.stroke});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final y = size.height / 2;
+    final path = Path()
+      ..moveTo(11.5, y - 8)
+      ..lineTo(0, y + 2)
+      ..lineTo(11.5, y + 6);
+    canvas.drawPath(path, Paint()..color = fill);
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = stroke
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5
+        ..strokeJoin = StrokeJoin.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_TailPainter old) =>
+      old.fill != fill || old.stroke != stroke;
 }
 
 /// (i) help: hover or click shows a themed popup. Help lives here, never as
