@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:archive/archive.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
@@ -46,7 +47,6 @@ class MyApp extends StatelessWidget {
       theme: buildTheme(Palette.build(dark: false)),
       darkTheme: buildTheme(Palette.build(dark: true)),
       themeMode: ThemeMode.system,
-      builder: (context, child) => Stack(children: [?child, const ToastHost()]),
       home: const HomePage(),
     );
   }
@@ -211,6 +211,16 @@ class _HomePageState extends State<HomePage> {
       await _refreshLocalBackups();
       await _appendLog('App launch version: ${Updater.current}');
       await _welcome(isNew);
+      // Debug builds only: WADDONSYNC_TOAST_DEMO=1 shows both toast kinds.
+      if (kDebugMode && Platform.environment['WADDONSYNC_TOAST_DEMO'] == '1') {
+        _showUpdateAvailable(
+          const Release(AppVersion(9, 9, 9), 'v9.9.9', '', null, 0),
+        );
+        Future<void>.delayed(
+          const Duration(seconds: 14),
+          () => Toasts.notice('Log copied to the clipboard.'),
+        );
+      }
       _updater.start();
     });
   }
@@ -3165,7 +3175,10 @@ class _HomePageState extends State<HomePage> {
           ? Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                for (final b in actionButtons) ...[b, const SizedBox(height: 8)],
+                for (final b in actionButtons) ...[
+                  b,
+                  const SizedBox(height: 8),
+                ],
                 ?taskStatus,
                 const SizedBox(height: 12),
                 // The penguin grows into whatever room the card has left.
@@ -3268,7 +3281,11 @@ class _HomePageState extends State<HomePage> {
               padding: pad,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [top, const SizedBox(height: gap), bottom],
+                children: [
+                  top,
+                  const SizedBox(height: gap),
+                  bottom,
+                ],
               ),
             );
           }
