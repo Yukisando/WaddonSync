@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -83,17 +84,22 @@ class Section extends StatelessWidget {
   }
 }
 
-/// The penguin, bobbing beside a speech bubble. It hops when a task
-/// succeeds, droops when one fails, and bobs faster while [busy].
+/// The penguin and his status bubble. The bubble says what the app is doing
+/// right now (the running task's step, else the last result, else [line]),
+/// so it always carries news. He hops when a task succeeds, droops when one
+/// fails, and bobs faster while busy. [onTap] makes the bubble a button
+/// (e.g. "Update available! Click me").
 class Mascot extends StatefulWidget {
   final String line;
   final bool busy;
   final double size;
+  final VoidCallback? onTap;
   const Mascot({
     super.key,
     required this.line,
     this.busy = false,
     this.size = 92,
+    this.onTap,
   });
 
   @override
@@ -110,26 +116,42 @@ class _MascotState extends State<Mascot> with TickerProviderStateMixin {
     duration: const Duration(milliseconds: 700),
   );
   bool? _mood; // true = cheering, false = sad, null = calm
-  DateTime _moodAt = DateTime(0);
+  Timer? _moodTimer;
 
   @override
   void initState() {
     super.initState();
     TaskController.lastResult.addListener(_onResult);
+    TaskController.live.addListener(_onLive);
+  }
+
+  bool get _busy => widget.busy || TaskController.live.value != null;
+
+  void _onLive() {
+    if (!mounted) return;
+    setState(() {
+      if (TaskController.live.value != null) _mood = null;
+    });
+    _syncBob();
+  }
+
+  void _syncBob() {
+    final ms = _busy ? 700 : 2400;
+    if (_bob.duration?.inMilliseconds != ms) {
+      _bob.duration = Duration(milliseconds: ms);
+      _bob.repeat();
+    }
   }
 
   void _onResult() {
     final r = TaskController.lastResult.value;
     if (r == null || !mounted) return;
-    setState(() {
-      _mood = r;
-      _moodAt = DateTime.now();
-    });
+    setState(() => _mood = r);
     if (r) _hop.forward(from: 0);
-    Future.delayed(const Duration(seconds: 25), () {
-      if (mounted && DateTime.now().difference(_moodAt).inSeconds >= 24) {
-        setState(() => _mood = null);
-      }
+    // The result stays in the bubble a while, then the status line returns.
+    _moodTimer?.cancel();
+    _moodTimer = Timer(const Duration(seconds: 25), () {
+      if (mounted) setState(() => _mood = null);
     });
   }
 
@@ -137,8 +159,7 @@ class _MascotState extends State<Mascot> with TickerProviderStateMixin {
   void didUpdateWidget(Mascot old) {
     super.didUpdateWidget(old);
     if (widget.busy != old.busy) {
-      _bob.duration = Duration(milliseconds: widget.busy ? 700 : 2400);
-      _bob.repeat();
+      _syncBob();
       if (widget.busy) _mood = null;
     }
   }
@@ -146,6 +167,8 @@ class _MascotState extends State<Mascot> with TickerProviderStateMixin {
   @override
   void dispose() {
     TaskController.lastResult.removeListener(_onResult);
+    TaskController.live.removeListener(_onLive);
+    _moodTimer?.cancel();
     _bob.dispose();
     _hop.dispose();
     super.dispose();
@@ -153,13 +176,19 @@ class _MascotState extends State<Mascot> with TickerProviderStateMixin {
 
   @override
   Widget build(BuildContext context) {
-    final line = widget.busy
-        ? widget.line
-        : _mood == true
-        ? 'All safe and sound! Your addons are tucked away.'
-        : _mood == false
-        ? "Oof, that one didn't work. The details are in the window."
-        : widget.line;
+    final live = TaskController.live.value;
+    final done = TaskController.lastHeadline;
+    final line =
+        live ??
+        (widget.busy
+            ? widget.line
+            : _mood == true
+            ? 'Done! $done'
+            : _mood == false
+            ? "That didn't work: $done"
+            : widget.line);
+    final busy = _busy;
+    final tap = live == null && _mood == null ? widget.onTap : null;
     return Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
@@ -167,9 +196,9 @@ class _MascotState extends State<Mascot> with TickerProviderStateMixin {
           animation: Listenable.merge([_bob, _hop]),
           builder: (context, child) {
             final t = _bob.value * 2 * math.pi;
-            final bob = math.sin(t) * (widget.busy ? 3 : 4);
+            final bob = math.sin(t) * (busy ? 3 : 4);
             final hop = math.sin(_hop.value * math.pi) * -18;
-            final tilt = widget.busy
+            final tilt = busy
                 ? math.sin(t) * 0.06
                 : _mood == false
                 ? -0.08
@@ -187,7 +216,7 @@ class _MascotState extends State<Mascot> with TickerProviderStateMixin {
           ),
         ),
         const SizedBox(width: 6),
-        Flexible(child: _SpeechBubble(line)),
+        Flexible(child: _SpeechBubble(line, onTap: tap)),
       ],
     );
   }
@@ -195,13 +224,14 @@ class _MascotState extends State<Mascot> with TickerProviderStateMixin {
 
 class _SpeechBubble extends StatelessWidget {
   final String text;
-  const _SpeechBubble(this.text);
+  final VoidCallback? onTap;
+  const _SpeechBubble(this.text, {this.onTap});
 
   @override
   Widget build(BuildContext context) {
     final c = Palette.of(context);
     final fill = c.dark ? c.control : c.window;
-    return CustomPaint(
+    final bubble = CustomPaint(
       painter: _TailPainter(fill: fill, stroke: c.controlBorder),
       child: Container(
         margin: const EdgeInsets.only(left: 10),
@@ -215,11 +245,17 @@ class _SpeechBubble extends StatelessWidget {
           duration: const Duration(milliseconds: 250),
           child: Text(
             text,
-            key: ValueKey(text),
+            // Same key while only the percentage moves: no fade per tick.
+            key: ValueKey(text.replaceAll(RegExp(r'\s*\d+%$'), '')),
             style: TextStyle(fontSize: 14, color: c.text, height: 1.35),
           ),
         ),
       ),
+    );
+    if (onTap == null) return bubble;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(onTap: onTap, child: bubble),
     );
   }
 }

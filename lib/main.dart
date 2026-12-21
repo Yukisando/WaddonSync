@@ -86,31 +86,40 @@ class _HomePageState extends State<HomePage> {
 
   bool get hasWowFolder => wowRoots.isNotEmpty;
 
-  // What the penguin says when nothing is going on (one per launch).
-  static const _idleLines = [
-    'Ready to waddle your addons to safety!',
-    'Your UI took hours to perfect. Let\'s keep it safe.',
-    'Back up before the next patch breaks something!',
-    'I guard SavedVariables with my life. And my cape.',
-  ];
-  final _idleLine =
-      _idleLines[DateTime.now().millisecondsSinceEpoch % _idleLines.length];
-
+  /// The penguin's bubble: what the app is doing or what needs doing.
+  /// Running blocking tasks speak for themselves (TaskController.live).
   String get _mascotLine {
-    if (isWorking) return 'Packing things up... hold my helmet.';
+    final up = _updater;
+    if (up.installing) return 'Downloading the update! ${up.percent}%';
+    if (isWorking) {
+      return switch (_taskLabel) {
+        'Loading your Google Drive saves...' => 'Looking at your Drive saves!',
+        'Downloading backup from Google Drive...' => 'Downloading!',
+        'Finding your latest backup...' => 'Finding your latest backup!',
+        _ => 'Working on it!',
+      };
+    }
     if (!hasWowFolder) {
-      return 'I can\'t find World of Warcraft. Help me look with '
-          '"Find on all drives"?';
+      return 'I can\'t find World of Warcraft. Try "Find on all drives".';
     }
     if (detectedFlavors.isEmpty) {
       return 'No game versions in there. Point me at the folder that holds '
           '_retail_ or _classic_.';
     }
-    if (selectedFlavors.isEmpty) {
-      return 'Tick a game version and I\'ll pack it up.';
+    if (selectedFlavors.isEmpty) return 'Tick a game version to back it up.';
+    if (up.available case final a?) {
+      return 'Update available! Version ${a.version}. Click me to install it.';
     }
-    return _idleLine;
+    if (up.checking) return 'Checking for updates...';
+    if (up.error != null) return 'Couldn\'t check for updates.';
+    if (up.upToDate) return 'You\'re up to date! (${Updater.current})';
+    return 'Ready! $_versionsLabel selected.';
   }
+
+  VoidCallback? get _mascotTap =>
+      _updater.available != null && !_updater.installing && !isWorking
+      ? _installUpdate
+      : null;
 
   /// Adds a WoW folder. Returns how many new game versions it brought.
   int _addWowRoot(String path) {
@@ -1208,7 +1217,7 @@ class _HomePageState extends State<HomePage> {
                           Row(
                             children: [
                               Image.asset(
-                                'assets/icon.png',
+                                'assets/app_icon.png',
                                 width: 36,
                                 height: 36,
                               ),
@@ -3166,7 +3175,8 @@ class _HomePageState extends State<HomePage> {
                       alignment: Alignment.bottomCenter,
                       child: Mascot(
                         line: _mascotLine,
-                        busy: isWorking,
+                        busy: isWorking || _updater.installing,
+                        onTap: _mascotTap,
                         // Leave the bubble at least half the card's width.
                         size: [
                           room.maxHeight - 8,
@@ -3182,7 +3192,11 @@ class _HomePageState extends State<HomePage> {
           : Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Mascot(line: _mascotLine, busy: isWorking),
+                Mascot(
+                  line: _mascotLine,
+                  busy: isWorking || _updater.installing,
+                  onTap: _mascotTap,
+                ),
                 const SizedBox(height: 14),
                 Wrap(spacing: 8, runSpacing: 8, children: actionButtons),
                 ?taskStatus,

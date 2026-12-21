@@ -292,7 +292,7 @@ class _ToastCardState extends State<_ToastCard>
                 child: Stack(
                   clipBehavior: Clip.none,
                   children: [
-                    Image.asset('assets/icon.png', width: 32, height: 32),
+                    Image.asset('assets/app_icon.png', width: 32, height: 32),
                     if (kindColor != null)
                       Positioned(
                         right: -3,

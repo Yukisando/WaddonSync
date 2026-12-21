@@ -23,6 +23,34 @@ class TaskController extends ChangeNotifier {
   /// Outcome of the last finished task (true = it worked), for the mascot.
   static final lastResult = ValueNotifier<bool?>(null);
 
+  /// Headline of the last finished task, for the mascot's bubble.
+  static String lastHeadline = '';
+
+  /// What the running task does right now, short enough for the mascot's
+  /// bubble ("Zipping! 40%"). Null when no blocking task runs.
+  static final live = ValueNotifier<String?>(null);
+
+  /// Step names as the penguin says them.
+  static const _says = {
+    'Collect the files': 'Gathering your files!',
+    'Compress the backup': 'Zipping!',
+    'Connect to Google Drive': 'Connecting to Google Drive!',
+    'Upload': 'Uploading!',
+    'Check the save on Google Drive': 'Double-checking the save!',
+    'Download from Google Drive': 'Downloading!',
+    'Restore the files into WoW': 'Restoring your files!',
+  };
+
+  void _publish() {
+    if (_outcome != _Outcome.running || _current < 0 || _current >= steps.length) {
+      return;
+    }
+    final step = steps[_current];
+    final say = _says[step] ?? '$step...';
+    final p = _progress;
+    live.value = p != null && p > 0 && p < 1 ? '$say ${(p * 100).round()}%' : say;
+  }
+
   final String title;
   final List<String> steps;
   int _current = -1;
@@ -42,6 +70,7 @@ class TaskController extends ChangeNotifier {
     _current = index;
     _detail = detail;
     _progress = progress;
+    _publish();
     notifyListeners();
   }
 
@@ -49,6 +78,7 @@ class TaskController extends ChangeNotifier {
   void progress(double? value, {String? detail}) {
     _progress = value?.clamp(0.0, 1.0);
     if (detail != null) _detail = detail;
+    _publish();
     notifyListeners();
   }
 
@@ -59,6 +89,8 @@ class TaskController extends ChangeNotifier {
   }) {
     _outcome = warning ? _Outcome.warning : _Outcome.success;
     _headline = headline;
+    lastHeadline = headline;
+    live.value = null;
     lastResult.value = null; // so two wins in a row both notify
     lastResult.value = true;
     _lines = lines;
@@ -69,6 +101,8 @@ class TaskController extends ChangeNotifier {
   void fail(String message, {String? details}) {
     _outcome = _Outcome.failure;
     _headline = message;
+    lastHeadline = message;
+    live.value = null;
     lastResult.value = null;
     lastResult.value = false;
     _errorDetails = details;
@@ -128,6 +162,7 @@ Future<T?> runBlockingTask<T>(
     await dialog;
   } finally {
     TaskController.busy = false;
+    TaskController.live.value = null;
   }
   return ok ? result : null;
 }

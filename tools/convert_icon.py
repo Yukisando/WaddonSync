@@ -5,7 +5,7 @@ import time
 from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PNG = os.path.join(ROOT, 'assets', 'icon.png')
+PNG = os.path.join(ROOT, 'assets', 'app_icon.png')
 ICO_DIR = os.path.join(ROOT, 'windows', 'runner', 'resources')
 ICO_PATH = os.path.join(ICO_DIR, 'app_icon.ico')
 
