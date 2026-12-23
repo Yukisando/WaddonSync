@@ -86,7 +86,8 @@ class Section extends StatelessWidget {
 
 /// The penguin and his status bubble. The bubble says what the app is doing
 /// right now (the running task's step, else the last result, else [line]),
-/// so it always carries news. He hops when a task succeeds, droops when one
+/// so it always carries news. Only he and his board move, the wave under them
+/// stays still (tools/make_mascot_layers.py splits the art). He hops when a task succeeds, droops when one
 /// fails, and bobs faster while busy. [onTap] makes the bubble a button
 /// (e.g. "Update available! Click me").
 class Mascot extends StatefulWidget {
@@ -174,6 +175,13 @@ class _MascotState extends State<Mascot> with TickerProviderStateMixin {
     super.dispose();
   }
 
+  Widget _layer(String asset) => Image.asset(
+    asset,
+    width: widget.size,
+    height: widget.size,
+    filterQuality: FilterQuality.medium,
+  );
+
   @override
   Widget build(BuildContext context) {
     final live = TaskController.live.value;
@@ -196,24 +204,26 @@ class _MascotState extends State<Mascot> with TickerProviderStateMixin {
           animation: Listenable.merge([_bob, _hop]),
           builder: (context, child) {
             final t = _bob.value * 2 * math.pi;
-            final bob = math.sin(t) * (busy ? 3 : 4);
+            // Mostly upwards: a deep dip would push the board through the wave.
+            final bob = math.sin(t) * (busy ? 3 : 3.5) - 1.5;
             final hop = math.sin(_hop.value * math.pi) * -18;
             final tilt = busy
                 ? math.sin(t) * 0.06
                 : _mood == false
                 ? -0.08
                 : math.sin(_hop.value * 2 * math.pi) * 0.08;
-            return Transform.translate(
-              offset: Offset(0, bob + hop),
-              child: Transform.rotate(angle: tilt, child: child),
+            return Stack(
+              clipBehavior: Clip.none,
+              children: [
+                _layer('assets/mascot_wave.png'),
+                Transform.translate(
+                  offset: Offset(0, bob + hop),
+                  child: Transform.rotate(angle: tilt, child: child),
+                ),
+              ],
             );
           },
-          child: Image.asset(
-            'assets/icon.png',
-            width: widget.size,
-            height: widget.size,
-            filterQuality: FilterQuality.medium,
-          ),
+          child: _layer('assets/mascot_surfer.png'),
         ),
         const SizedBox(width: 6),
         Flexible(child: _SpeechBubble(line, onTap: tap)),
